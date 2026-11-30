@@ -494,6 +494,16 @@ async fn fs_list(sessions: S<'_>, target: FsTarget, path: String) -> CmdResult<L
 }
 
 #[tauri::command]
+async fn fs_read_text(sessions: S<'_>, target: FsTarget, path: String) -> CmdResult<files::TextFile> {
+    files::read_text(&sessions, target, path).await.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn fs_write_text(sessions: S<'_>, target: FsTarget, path: String, text: String) -> CmdResult<()> {
+    files::write_text(&sessions, target, path, text).await.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
 async fn fs_mkdir(sessions: S<'_>, target: FsTarget, path: String) -> CmdResult<()> {
     files::mkdir(&sessions, target, path).await.map_err(err)
 }
@@ -845,6 +855,8 @@ pub fn run() {
             default_highlight_rules,
             fs_home,
             fs_list,
+            fs_read_text,
+            fs_write_text,
             fs_mkdir,
             fs_rename,
             fs_remove,

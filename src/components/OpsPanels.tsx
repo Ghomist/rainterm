@@ -35,10 +35,12 @@ import { Select } from "@/components/ui/controls";
 import { IconButton, PanelHeader, SearchField } from "@/components/ui/panel";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip } from "@/components/ui/tooltip";
+import { type Container, ENGINES, type Engine, engineDef, type Exec, type ImageRow, shq } from "@/lib/containers";
 import { ipc, type PortEntry } from "@/lib/ipc";
 import { confirm, prompt, toast } from "@/lib/overlay";
 import { cn } from "@/lib/utils";
 import { useActivePane, useApp } from "@/store/app";
+import { InspectDialog, openInspect } from "./ContainerInspect";
 import { openRunDialog, RunContainerDialog } from "./ContainerRun";
 import { ConnectionsView, FirewallView } from "./ServerPanels";
 import { tr } from "@/lib/i18n";
@@ -538,29 +540,33 @@ export function PortsPanel() {
 
 // ------------------------------------------------------------------ containers
 
-interface Container {
-  id: string;
-  name: string;
-  image: string;
-  state: string;
-  status: string;
-  ports: string;
+/** Container engines found per machine (docker, podman, containerd via nerdctl / crictl). */
+const enginesFound = new Map<string, Engine[]>();
+/** Picked engine / containerd namespace per machine (kept while the app runs). */
+const enginePick = new Map<string, Engine>();
+const nsPick = new Map<string, string>();
+/** machine:engine pairs that needed sudo: commands typed for them get it too. */
+const sudoFor = new Set<string>();
+
+async function findEngines(t: Target): Promise<Engine[]> {
+  const hit = enginesFound.get(t.key);
+  if (hit) return hit;
+  const ok = await Promise.all(ENGINES.map((e) => ipc.opsRun(t.sessionId, e, ["--version"]).then((r) => r.code === 0, () => false)));
+  const found = ENGINES.filter((_, i) => ok[i]);
+  if (!found.length) throw new Error(`No container engine found${t.sessionId ? " on this server" : ""} (docker, podman, nerdctl or crictl)`);
+  enginesFound.set(t.key, found);
+  return found;
 }
 
-const SEP = "|~|";
-const toolFor = new Map<string, "docker" | "podman">();
-
-async function containerTool(t: Target) {
-  const hit = toolFor.get(t.key);
-  if (hit) return hit;
-  for (const tool of ["docker", "podman"] as const) {
-    const r = await ipc.opsRun(t.sessionId, tool, ["--version"]);
-    if (r.code === 0) {
-      toolFor.set(t.key, tool);
-      return tool;
-    }
+/** Run an engine; non-zero exit → Error with its stderr. Notes when it needed sudo. */
+async function runEngine(t: Target, engine: Engine, args: string[]): Promise<string> {
+  const r = await ipc.opsRun(t.sessionId, engine, args);
+  if (r.sudo) sudoFor.add(`${t.key}:${engine}`);
+  if (r.code !== 0) {
+    const msg = (r.stderr || r.stdout).trim().split("\n").slice(-3).join("\n");
+    throw new Error(msg || `exit code ${r.code}`);
   }
-  throw new Error(`Neither docker nor podman is installed${t.sessionId ? " on this server" : ""}`);
+  return r.stdout;
 }
 
 const stateDot = (s: string): keyof typeof dotCls =>
@@ -571,72 +577,72 @@ export function ContainersPanel() {
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [view, setView] = useState<"containers" | "images">("containers");
-  const { data, error, loading, refresh } = usePoll(
-    target?.key ?? null,
-    async () => {
-      const tool = await containerTool(target!);
-      const out = await run(target!, tool, [
-        "ps",
-        "-a",
-        "--format",
-        ["{{.ID}}", "{{.Names}}", "{{.Image}}", "{{.State}}", "{{.Status}}", "{{.Ports}}"].join(SEP),
-      ]);
-      const list = out
-        .split("\n")
-        .filter((l) => l.includes(SEP))
-        .map((l) => {
-          const [id, name, image, state, status, ports] = l.split(SEP);
-          return { id, name, image, state: state.toLowerCase(), status, ports } satisfies Container;
-        })
-        .sort((a, b) => Number(b.state === "running") - Number(a.state === "running") || a.name.localeCompare(b.name));
-      return { tool, list };
-    },
-    5000,
-  );
+  const [engines, setEngines] = useState<{ key: string; list: Engine[]; error?: string } | null>(null);
+  const [, rerender] = useState(0);
 
-  const images = usePoll(
-    view === "images" && target ? `${target.key}:images` : null,
-    async () => {
-      const tool = await containerTool(target!);
-      const out = await run(target!, tool, [
-        "images",
-        "--format",
-        ["{{.Repository}}", "{{.Tag}}", "{{.ID}}", "{{.Size}}", "{{.CreatedSince}}"].join(SEP),
-      ]);
-      return out
-        .split("\n")
-        .filter((l) => l.includes(SEP))
-        .map((l) => {
-          const [repo, tag, id, size, created] = l.split(SEP);
-          return { repo, tag, id, size, created, ref: tag && tag !== "<none>" ? `${repo}:${tag}` : id };
-        });
-    },
-    15000,
+  useEffect(() => {
+    if (!target) return;
+    let alive = true;
+    findEngines(target).then(
+      (list) => alive && setEngines({ key: target.key, list }),
+      (e) => alive && setEngines({ key: target.key, list: [], error: String(e).replace(/^Error: /, "") }),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [target?.key]);
+
+  const found = engines?.key === target?.key ? engines : null;
+  const engine: Engine | null = found?.list.length ? (found.list.includes(enginePick.get(target!.key)!) ? enginePick.get(target!.key)! : found.list[0]) : null;
+  const def = engine ? engineDef(engine) : null;
+
+  // containerd keeps containers in namespaces (Kubernetes: k8s.io): nerdctl picks one.
+  const namespaces = usePoll(
+    target && engine === "nerdctl" ? `${target.key}:ns` : null,
+    async () => (await runEngine(target!, "nerdctl", ["namespace", "ls", "-q"])).split("\n").map((s) => s.trim()).filter(Boolean),
+    60000,
   );
+  const nsList = engine === "nerdctl" ? (namespaces.data ?? []) : [];
+  const ns = engine === "nerdctl" ? (nsList.includes(nsPick.get(target!.key) ?? "") ? nsPick.get(target!.key)! : nsList.includes("default") ? "default" : (nsList[0] ?? "default")) : "";
+  const nsArgs = ns ? ["--namespace", ns] : [];
+
+  const exec: Exec | null =
+    target && engine ? Object.assign((args: string[]) => runEngine(target, engine, [...nsArgs, ...args]), { key: `${target.key}:${engine}:${ns}` }) : null;
+  const pollKey = exec?.key ?? null;
+
+  const { data, error, loading, refresh } = usePoll(pollKey, () => def!.list(exec!), 5000);
+  const images = usePoll(view === "images" && pollKey ? `${pollKey}:images` : null, () => def!.images(exec!), 15000);
+
+  /** A command line for the terminal: sudo / namespace as the panel ran it. */
+  const term = (args: string[]) =>
+    typeInto([...(target && engine && sudoFor.has(`${target.key}:${engine}`) ? ["sudo"] : []), engine ?? "docker", ...nsArgs, ...args].map(shq).join(" "));
 
   const q = query.trim().toLowerCase();
-  const list = (data?.list ?? []).filter((c) => !q || `${c.name} ${c.image} ${c.id} ${c.ports}`.toLowerCase().includes(q));
+  const list = (data ?? []).filter((c) => !q || `${c.name} ${c.image} ${c.id} ${c.ports} ${c.pod ?? ""}`.toLowerCase().includes(q));
   const imageList = (images.data ?? []).filter((i) => !q || `${i.repo} ${i.tag} ${i.id}`.toLowerCase().includes(q));
 
   /** Containers made from an image (by ref, bare repo = :latest, or image id). */
   const usersOf = (ref: string, id?: string) =>
-    (data?.list ?? []).filter((c) => {
+    (data ?? []).filter((c) => {
       const img = c.image;
       return img === ref || `${img}:latest` === ref || img === ref.replace(/:latest$/, "") || (!!id && id.startsWith(img));
     });
   const runFrom = (image: string, from?: string, imageId?: string) => {
-    if (!target) return;
+    if (!exec || !engine || !def?.canRun) return;
     openRunDialog({
       image,
-      tool: data?.tool ?? "docker",
+      tool: engine,
       earlier: usersOf(image, imageId).map((c) => ({ id: c.id, name: c.name })),
       from,
-      exec: (args) => run(target, data?.tool ?? "docker", args),
+      exec,
       onDone: () => refresh(),
     });
   };
-  const removeImage = async (i: { ref: string; id: string }) => {
-    if (!target) return;
+  const inspect = (kind: "container" | "image", ref: string, title: string, tab?: "history") =>
+    exec && def && openInspect({ kind, title, tab, load: () => def.inspect(exec, kind, ref) });
+
+  const removeImage = async (i: ImageRow) => {
+    if (!exec || !def) return;
     const n = usersOf(i.ref, i.id).length;
     const ok = await confirm({
       title: tr("Remove image “{0}”?", { 0: i.ref }),
@@ -646,17 +652,16 @@ export function ContainersPanel() {
     });
     if (!ok) return;
     try {
-      await run(target, data?.tool ?? "docker", ["rmi", i.ref]);
+      await exec(def.rmi(i.ref));
       images.refresh();
     } catch (e) {
       fail(`Couldn't remove ${i.ref}`, e);
     }
   };
-  const tool = data?.tool ?? "docker";
-  const running = (data?.list ?? []).filter((c) => c.state === "running").length;
+  const running = (data ?? []).filter((c) => c.state === "running").length;
 
   const act = async (c: Container, verb: "start" | "stop" | "restart" | "rm", label: string) => {
-    if (!target) return;
+    if (!exec || !def) return;
     if (verb === "rm") {
       const ok = await confirm({
         title: tr("Remove container “{0}”?", { 0: c.name }),
@@ -668,7 +673,7 @@ export function ContainersPanel() {
     }
     setBusy(c.id);
     try {
-      await run(target, tool, verb === "rm" ? ["rm", "-f", c.id] : [verb, c.id]);
+      await exec(def.action(verb, c.id));
       refresh();
     } catch (e) {
       fail(`Couldn't ${label} ${c.name}`, e);
@@ -676,6 +681,38 @@ export function ContainersPanel() {
       setBusy(null);
     }
   };
+
+  const pickers =
+    found && (found.list.length > 1 || nsList.length > 1) ? (
+      <div className="flex gap-1.5">
+        {found.list.length > 1 && (
+          <Select
+            className="h-7 flex-1 text-[12px]"
+            value={engine ?? ""}
+            onChange={(v) => {
+              enginePick.set(target!.key, v as Engine);
+              rerender((n) => n + 1);
+            }}
+            options={found.list.map((e) => ({ value: e, label: engineDef(e).label }))}
+          />
+        )}
+        {nsList.length > 1 && (
+          <Tooltip content={tr("containerd namespace (Kubernetes uses k8s.io)")}>
+            <span className="flex-1">
+              <Select
+                className="h-7 w-full text-[12px]"
+                value={ns}
+                onChange={(v) => {
+                  nsPick.set(target!.key, v);
+                  rerender((n) => n + 1);
+                }}
+                options={nsList.map((n) => ({ value: n, label: n }))}
+              />
+            </span>
+          </Tooltip>
+        )}
+      </div>
+    ) : null;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -687,21 +724,28 @@ export function ContainersPanel() {
         onRefresh={view === "images" ? images.refresh : refresh}
       />
       <RunContainerDialog />
+      <InspectDialog />
       {!target ? (
         <Empty icon={<Boxes />} text={reason} />
+      ) : found?.error ? (
+        <Empty error text={found.error} />
       ) : error && !data ? (
-        <Empty error text={error} />
-      ) : !data ? (
-        <Empty icon={<Boxes className="animate-pulse" />} text={tr("Asking docker…")} />
+        <>
+          {pickers && <div className="px-2 pb-1.5">{pickers}</div>}
+          <Empty error text={error} />
+        </>
+      ) : !data || !def ? (
+        <Empty icon={<Boxes className="animate-pulse" />} text={engine ? tr("Asking {0}…", { 0: engine }) : tr("Looking for docker, podman or containerd…")} />
       ) : (
         <>
           <div className="grid gap-1.5 px-2 pb-1.5">
+            {pickers}
             <Tabs
               id="containers"
               value={view}
               onChange={setView}
               options={[
-                { value: "containers", label: tr("Containers ({0}/{1})", { 0: running, 1: data.list.length }) },
+                { value: "containers", label: tr("Containers ({0}/{1})", { 0: running, 1: data.length }) },
                 { value: "images", label: images.data ? tr("Images ({0})", { 0: images.data.length }) : tr("Images") },
               ]}
             />
@@ -722,30 +766,36 @@ export function ContainersPanel() {
                     <Row
                       key={i.id + i.ref}
                       title={i.ref}
-                      detail={`${i.id.slice(0, 12)} · ${i.size} · ${i.created}${n ? ` · ${n} container${n > 1 ? "s" : ""}` : ""}`}
+                      detail={[i.id.slice(0, 12), i.size, i.created, n ? `${n} container${n > 1 ? "s" : ""}` : ""].filter(Boolean).join(" · ")}
                       actions={
-                        <Act tip={tr("Run a container…")} onClick={() => runFrom(i.ref, undefined, i.id)}>
-                          <Play />
-                        </Act>
+                        def.canRun ? (
+                          <Act tip={tr("Run a container…")} onClick={() => runFrom(i.ref, undefined, i.id)}>
+                            <Play />
+                          </Act>
+                        ) : undefined
                       }
                       menu={
                         <>
-                          <ContextMenuItem onSelect={() => typeInto(`${tool} image inspect ${i.ref}`)}>
+                          <ContextMenuItem onSelect={() => inspect("image", i.ref, i.ref)}>
                             <FileText /> {tr("Inspect")}
                           </ContextMenuItem>
-                          <ContextMenuItem onSelect={() => typeInto(`${tool} history ${i.ref}`)}>
+                          <ContextMenuItem onSelect={() => inspect("image", i.ref, i.ref, "history")}>
                             <FileText /> {tr("Layer history")}
                           </ContextMenuItem>
                           <ContextMenuItem onSelect={() => copy(i.ref)}>
                             <ClipboardCopy /> {tr("Copy name")}
                           </ContextMenuItem>
                           <ContextMenuSeparator />
-                          <ContextMenuItem onSelect={() => runFrom(i.ref, undefined, i.id)}>
-                            <Play /> {tr("Run a container…")}
-                          </ContextMenuItem>
-                          <ContextMenuItem onSelect={() => typeInto(`${tool} pull ${i.ref}`)}>
-                            <RotateCw /> {tr("Pull again")}
-                          </ContextMenuItem>
+                          {def.canRun && (
+                            <ContextMenuItem onSelect={() => runFrom(i.ref, undefined, i.id)}>
+                              <Play /> {tr("Run a container…")}
+                            </ContextMenuItem>
+                          )}
+                          {def.canPull && (
+                            <ContextMenuItem onSelect={() => term(def.pull(i.ref))}>
+                              <RotateCw /> {tr("Pull again")}
+                            </ContextMenuItem>
+                          )}
                           <ContextMenuSeparator />
                           <ContextMenuItem destructive onSelect={() => void removeImage(i)}>
                             <Trash2 /> {tr("Remove image")}
@@ -769,16 +819,16 @@ export function ContainersPanel() {
                     dot={stateDot(c.state)}
                     busy={busy === c.id}
                     title={c.name}
-                    detail={c.ports ? `${c.image} · ${c.ports}` : c.image}
+                    detail={[c.pod, c.image, c.ports].filter(Boolean).join(" · ")}
                     right={c.status.replace(/ \(.*\)$/, "")}
                     actions={
                       <>
                         {up ? (
                           <>
-                            <Act tip={tr("Follow logs in terminal")} onClick={() => typeInto(`${tool} logs -f --tail 200 ${c.name}`)}>
+                            <Act tip={tr("Follow logs in terminal")} onClick={() => term(def.logs(c.id, true))}>
                               <FileText />
                             </Act>
-                            <Act tip={tr("Open a shell in terminal")} onClick={() => typeInto(`${tool} exec -it ${c.name} sh`)}>
+                            <Act tip={tr("Open a shell in terminal")} onClick={() => term(def.shell(c.id))}>
                               <SquareTerminal />
                             </Act>
                             <Act tip={tr("Stop")} onClick={() => void act(c, "stop", "stop")}>
@@ -797,33 +847,37 @@ export function ContainersPanel() {
                         {/* Looking first; anything that changes the container last. */}
                         {up ? (
                           <>
-                            <ContextMenuItem onSelect={() => typeInto(`${tool} logs -f --tail 200 ${c.name}`)}>
+                            <ContextMenuItem onSelect={() => term(def.logs(c.id, true))}>
                               <FileText /> {tr("Follow logs")}
                             </ContextMenuItem>
-                            <ContextMenuItem onSelect={() => typeInto(`${tool} exec -it ${c.name} sh`)}>
+                            <ContextMenuItem onSelect={() => term(def.shell(c.id))}>
                               <SquareTerminal /> {tr("Open shell")}
                             </ContextMenuItem>
                           </>
                         ) : (
-                          <ContextMenuItem onSelect={() => typeInto(`${tool} logs --tail 200 ${c.name}`)}>
+                          <ContextMenuItem onSelect={() => term(def.logs(c.id, false))}>
                             <FileText /> {tr("Show logs")}
                           </ContextMenuItem>
                         )}
-                        <ContextMenuItem onSelect={() => typeInto(`${tool} inspect ${c.name}`)}>
+                        <ContextMenuItem onSelect={() => inspect("container", c.id, c.name)}>
                           <FileText /> {tr("Inspect")}
                         </ContextMenuItem>
                         <ContextMenuItem onSelect={() => copy(c.id)}>
                           <ClipboardCopy /> {tr("Copy ID")}
                         </ContextMenuItem>
                         <ContextMenuSeparator />
-                        <ContextMenuItem onSelect={() => runFrom(c.image, c.id)}>
-                          <Copy /> {tr("Run a copy…")}
-                        </ContextMenuItem>
+                        {def.canRun && (
+                          <ContextMenuItem onSelect={() => runFrom(c.image, c.id)}>
+                            <Copy /> {tr("Run a copy…")}
+                          </ContextMenuItem>
+                        )}
                         {up ? (
                           <>
-                            <ContextMenuItem onSelect={() => void act(c, "restart", "restart")}>
-                              <RotateCw /> {tr("Restart")}
-                            </ContextMenuItem>
+                            {def.canRestart && (
+                              <ContextMenuItem onSelect={() => void act(c, "restart", "restart")}>
+                                <RotateCw /> {tr("Restart")}
+                              </ContextMenuItem>
+                            )}
                             <ContextMenuItem onSelect={() => void act(c, "stop", "stop")}>
                               <Square /> {tr("Stop")}
                             </ContextMenuItem>

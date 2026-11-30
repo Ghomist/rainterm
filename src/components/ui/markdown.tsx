@@ -1,16 +1,50 @@
 // Rich markdown for agent reports and outputs (GFM: tables, task lists, strikethrough),
 // selectable, with copy / export actions.
 import { BookPlus, Check, Copy, Download } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { ipc } from "@/lib/ipc";
 import { newNote } from "@/lib/kb";
 import { tr } from "@/lib/i18n";
 import { toast } from "@/lib/overlay";
+import { writeClipboard } from "@/lib/term-session";
 import { cn } from "@/lib/utils";
 import { IconButton } from "./panel";
 import { useApp } from "@/store/app";
+
+/** Small "Copy" button for a code block (shown on hover, top right). */
+export function CopyCodeButton({ text, className }: { text: () => string; className?: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        void writeClipboard(text().replace(/\n$/, ""));
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1400);
+      }}
+      className={cn(
+        "press flex items-center gap-1 rounded bg-popover px-1.5 py-0.5 text-[10.5px] text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover:opacity-100 hover:text-foreground",
+        copied && "opacity-100",
+        className,
+      )}
+    >
+      {copied ? <Check className="size-3 text-success" /> : <Copy className="size-3" />} {copied ? tr("Copied") : tr("Copy")}
+    </button>
+  );
+}
+
+function CodePre(props: React.ComponentProps<"pre">) {
+  const ref = useRef<HTMLPreElement>(null);
+  const { node: _, ...rest } = props as React.ComponentProps<"pre"> & { node?: unknown };
+  return (
+    <div className="group relative">
+      <pre ref={ref} {...rest} />
+      <CopyCodeButton text={() => ref.current?.innerText ?? ""} className="absolute top-1 right-1" />
+    </div>
+  );
+}
 
 export function RichMarkdown({ text, className, compact }: { text: string; className?: string; compact?: boolean }) {
   return (
@@ -18,6 +52,7 @@ export function RichMarkdown({ text, className, compact }: { text: string; class
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
+          pre: CodePre,
           a: ({ href, children }) => (
             <a
               href={href}

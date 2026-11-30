@@ -17,6 +17,7 @@ import {
   Zap,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { CopyCodeButton } from "@/components/ui/markdown";
 import { IconButton, PanelHeader } from "@/components/ui/panel";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
@@ -324,6 +325,8 @@ function StepView({ s, pane, approving }: { s: Step; pane: Pane; approving: bool
     case "tool": {
       const live = s.state === "running" || s.state === "pending";
       const failed = s.state === "error";
+      const fileWrite = s.tool === "write_file" || s.tool === "edit_file";
+      const fileRead = s.tool === "read_file" || s.tool === "list_dir";
       return (
         <div className={cn("overflow-hidden rounded-md border", approving ? "border-warning/40 bg-warning/[0.06]" : "border-ov/[0.07] bg-inset/60")}>
           <button
@@ -362,15 +365,18 @@ function StepView({ s, pane, approving }: { s: Step; pane: Pane; approving: bool
             {s.exitCode != null && s.exitCode !== 0 && <span className="shrink-0 font-mono text-[10.5px] text-destructive">{tr("exit")}{" "}{s.exitCode}</span>}
             {s.result && <ChevronRight className={cn("size-3 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")} />}
           </button>
+          {approving && s.result && <ResultView s={s} />}
           {approving && (
             <div className="flex items-center gap-1.5 border-t border-warning/20 px-2 py-1.5">
-              <span className="flex-1 text-[11px] text-muted-foreground">{tr("Run this in the terminal?")}</span>
+              <span className="flex-1 text-[11px] text-muted-foreground">
+                {fileWrite ? tr("Make this change to the file?") : fileRead ? tr("Let it read this?") : tr("Run this in the terminal?")}
+              </span>
               <button
                 type="button"
                 onClick={() => answerApproval(pane.id, true)}
                 className="press rounded-md bg-primary px-2 py-0.5 text-[11.5px] font-medium text-primary-foreground"
               >
-                {tr("Run ⏎")}
+                {fileWrite || fileRead ? tr("Allow ⏎") : tr("Run ⏎")}
               </button>
               <button
                 type="button"
@@ -381,11 +387,7 @@ function StepView({ s, pane, approving }: { s: Step; pane: Pane; approving: bool
               </button>
             </div>
           )}
-          {open && s.result && (
-            <pre className="max-h-64 overflow-auto border-t border-ov/[0.06] px-2.5 py-1.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-muted-foreground select-text">
-              {s.result}
-            </pre>
-          )}
+          {open && !approving && s.result && <ResultView s={s} />}
         </div>
       );
     }
@@ -394,6 +396,23 @@ function StepView({ s, pane, approving }: { s: Step; pane: Pane; approving: bool
     case "note":
       return <div className="text-center text-[11px] text-muted-foreground">{s.text}</div>;
   }
+}
+
+/** A tool's output; file changes are a diff (+ / - lines colored). */
+function ResultView({ s }: { s: Extract<Step, { kind: "tool" }> }) {
+  const isDiff = (s.tool === "write_file" || s.tool === "edit_file") && s.state !== "error";
+  return (
+    <pre className="max-h-64 overflow-auto border-t border-ov/[0.06] px-2.5 py-1.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-muted-foreground select-text">
+      {isDiff
+        ? s.result?.split("\n").map((l, i) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: static lines
+            <div key={i} className={l.startsWith("+ ") ? "bg-success/10 text-success" : l.startsWith("- ") ? "bg-destructive/10 text-destructive" : undefined}>
+              {l || " "}
+            </div>
+          ))
+        : s.result}
+    </pre>
+  );
 }
 
 // ------------------------------------------------------------------ markdown (small)
@@ -482,20 +501,23 @@ function CodeBlock({ code, pane }: { code: string; pane?: Pane }) {
   return (
     <div className="group relative">
       <pre className="overflow-x-auto rounded-md bg-inset px-2.5 py-1.5 font-mono text-[11.5px] leading-relaxed text-foreground select-text">{code}</pre>
-      {oneLine && (
-        <Tooltip content={tr("Type it at the prompt (you press Enter)")} side="left">
-          <button
-            type="button"
-            onClick={() => {
-              pane?.session?.agentInput(code.trim());
-              pane?.session?.focus();
-            }}
-            className="press absolute top-1 right-1 flex items-center gap-1 rounded bg-popover px-1.5 py-0.5 text-[10.5px] text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover:opacity-100 hover:text-foreground"
-          >
-            <Keyboard className="size-3" /> {tr("Type")}
-          </button>
-        </Tooltip>
-      )}
+      <div className="absolute top-1 right-1 flex items-center gap-1">
+        <CopyCodeButton text={() => code} />
+        {oneLine && (
+          <Tooltip content={tr("Type it at the prompt (you press Enter)")} side="left">
+            <button
+              type="button"
+              onClick={() => {
+                pane?.session?.agentInput(code.trim());
+                pane?.session?.focus();
+              }}
+              className="press flex items-center gap-1 rounded bg-popover px-1.5 py-0.5 text-[10.5px] text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover:opacity-100 hover:text-foreground"
+            >
+              <Keyboard className="size-3" /> {tr("Type")}
+            </button>
+          </Tooltip>
+        )}
+      </div>
     </div>
   );
 }

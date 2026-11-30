@@ -37,13 +37,15 @@ import {
   fmtUptime,
   type MachineState,
   machineKey,
+  RANGES,
   type Sample,
+  setRange,
   useMonitor,
 } from "@/lib/monitor";
 import { confirm, toast } from "@/lib/overlay";
 import { cn } from "@/lib/utils";
 import { useActivePane, useApp } from "@/store/app";
-import { tr } from "@/lib/i18n";
+import { lang, tr } from "@/lib/i18n";
 
 export function useActiveMachine(): { key: string | null; state: MachineState | null } {
   const pane = useActivePane();
@@ -92,9 +94,12 @@ export function MonitorPanel() {
       ) : (
         <>
           <div className="px-2 pb-2">
-            <div className="truncate px-1 pb-2 text-[11.5px]">
-              <span className="font-medium">{snap.host || "—"}</span>
-              <span className="text-muted-foreground"> · {snap.os}</span>
+            <div className="flex items-center gap-2 px-1 pb-2">
+              <div className="min-w-0 flex-1 truncate text-[11.5px]">
+                <span className="font-medium">{snap.host || "—"}</span>
+                <span className="text-muted-foreground"> · {snap.os}</span>
+              </div>
+              <RangePicker />
             </div>
             <TabStrip active={current} count={tabs.length}>
               {tabs.map((t) => (
@@ -137,7 +142,7 @@ export function MonitorPanel() {
                 {current === "cpu" && <CpuTab state={state!} machine={key} />}
                 {current === "memory" && <MemoryTab state={state!} machine={key} />}
                 {current === "gpu" && <GpuTab state={state!} machine={key} />}
-                {current === "disk" && <DiskTab snap={snap} />}
+                {current === "disk" && <DiskTab snap={snap} history={state!.history} />}
               </motion.div>
             </AnimatePresence>
           </ScrollArea>
@@ -254,10 +259,10 @@ function Overview({ state, onOpen }: { state: MachineState; onOpen: (t: TabId) =
         <Tile icon={<HardDrive />} label={tr("Disk")} value={rootDisk ? `${pct(rootDisk.used, rootDisk.total).toFixed(0)}%` : "–"} sub={rootDisk ? tr("{0} free on {1}", { 0: fmtBytes(rootDisk.avail), 1: rootDisk.mount }) : ""} onClick={() => onOpen("disk")} />
       </div>
       <Card title={tr("CPU")}>
-        <AreaChart samples={h} pick={(s) => s.cpu} max={100} format={(v) => `${v.toFixed(0)}%`} />
+        <UsageChart samples={h} pick={(s) => s.cpu} />
       </Card>
       <Card title={tr("Memory")}>
-        <AreaChart samples={h} pick={(s) => s.mem} max={100} format={(v) => `${v.toFixed(0)}%`} />
+        <UsageChart samples={h} pick={(s) => s.mem} />
       </Card>
       <Card title={tr("Network")}>
         <NetChart samples={h} />
@@ -271,7 +276,7 @@ function CpuTab({ state, machine }: { state: MachineState; machine: string }) {
   return (
     <>
       <Card title={tr("Usage")} detail={snap.cpuName}>
-        <AreaChart samples={state.history} pick={(s) => s.cpu} max={100} format={(v) => `${v.toFixed(0)}%`} />
+        <UsageChart samples={state.history} pick={(s) => s.cpu} />
         <div className="flex justify-between text-[11px] text-muted-foreground tabular-nums">
           <span>{snap.cores.length} {tr("logical cores")}</span>
           {snap.load && <span>{tr("load")}{" "}{snap.load.map((l) => l.toFixed(2)).join(" · ")}</span>}
@@ -290,7 +295,7 @@ function MemoryTab({ state, machine }: { state: MachineState; machine: string })
   return (
     <>
       <Card title={tr("Usage")}>
-        <AreaChart samples={state.history} pick={(s) => s.mem} max={100} format={(v) => `${v.toFixed(0)}%`} />
+        <UsageChart samples={state.history} pick={(s) => s.mem} />
         <Meter label={tr("RAM")} used={snap.memUsed} total={snap.memTotal} />
         {snap.swapTotal > 0 && <Meter label={tr("Swap")} used={snap.swapUsed} total={snap.swapTotal} />}
       </Card>
@@ -324,7 +329,7 @@ function GpuTab({ state, machine }: { state: MachineState; machine: string }) {
           // biome-ignore lint/suspicious/noArrayIndexKey: device index is its identity
           <Card key={i} title={title} detail={g.name}>
             {i === 0 && g.util != null && (
-              <AreaChart samples={state.history} pick={(s) => s.gpu ?? 0} max={100} format={(v) => `${v.toFixed(0)}%`} />
+              <UsageChart samples={state.history} pick={(s) => s.gpu} />
             )}
             {i > 0 && g.util != null && <Meter label={npu ? tr("AI Core") : tr("Usage")} used={g.util} total={100} percentOnly />}
             {g.memTotal != null && g.memUsed != null && g.memTotal > 0 && (
@@ -365,7 +370,7 @@ function GpuTab({ state, machine }: { state: MachineState; machine: string }) {
   );
 }
 
-function DiskTab({ snap }: { snap: MonitorSnapshot }) {
+function DiskTab({ snap, history }: { snap: MonitorSnapshot; history: Sample[] }) {
   const totals = snap.disks.reduce((a, d) => ({ r: a.r + d.readRate, w: a.w + d.writeRate }), { r: 0, w: 0 });
   return (
     <>
@@ -373,6 +378,9 @@ function DiskTab({ snap }: { snap: MonitorSnapshot }) {
         <Tile icon={<ArrowDown />} label={tr("Read")} value={fmtRate(totals.r)} sub={tr("all disks")} />
         <Tile icon={<ArrowUp />} label={tr("Write")} value={fmtRate(totals.w)} sub={tr("all disks")} />
       </div>
+      <Card title={tr("Disk activity")}>
+        <DiskIoChart samples={history} />
+      </Card>
       <Card title={tr("File systems")} detail={tr("like df -h")}>
         <div className="grid grid-cols-[minmax(0,1fr)] gap-3">
           {snap.disks.map((d) => (
@@ -740,120 +748,210 @@ function CoreHeat({ cores }: { cores: number[] }) {
 const W = 300;
 const H = 64;
 
-function path(values: number[], max: number) {
-  const n = Math.max(values.length - 1, 1);
-  return values.map((v, i) => [(i / n) * W, H - 2 - (Math.min(v, max) / max) * (H - 6)] as const);
+interface Series {
+  label: string;
+  color: string;
+  pick: (s: Sample) => number | null;
 }
 
-function useHover(len: number) {
-  const [idx, setIdx] = useState<number | null>(null);
-  const onMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    const r = e.currentTarget.getBoundingClientRect();
-    const x = (e.clientX - r.left) / r.width;
-    setIdx(Math.round(x * Math.max(len - 1, 1)));
-  };
-  return { idx: idx !== null && idx < len ? idx : null, onMove, onLeave: () => setIdx(null) };
+/** "1 min" / "5 min" / "15 min". */
+const rangeLabel = (sec: number) => tr("{0} min", { 0: sec / 60 });
+
+/** Wall-clock time of a sample ("14:03:12"). */
+const clock = (t: number) => new Date(t).toLocaleTimeString(lang() === "zh" ? "zh-CN" : "en-GB", { hour12: false });
+
+/** Typical gap between samples: lines break where the machine wasn't sampled. */
+function gapLimit(s: Sample[]) {
+  const d: number[] = [];
+  for (let i = 1; i < s.length; i++) d.push(s[i].t - s[i - 1].t);
+  d.sort((a, b) => a - b);
+  const med = d.length ? d[Math.floor(d.length / 2)] : 2000;
+  return Math.max(12_000, med * 3);
 }
 
-function ago(t: number) {
-  const s = Math.round((Date.now() - t) / 1000);
-  return s < 2 ? "now" : `${s}s ago`;
-}
-
-function AreaChart({
+/** A time chart over the chosen range (1 / 5 / 15 min): x is time, so pauses in sampling
+ *  show as breaks. One y-axis; hover reads out the values at that moment; the header shows
+ *  the latest value, or the average and peak over the range. */
+function TimeChart({
   samples,
-  pick,
-  max,
+  series,
+  max: fixedMax,
   format,
 }: {
   samples: Sample[];
-  pick: (s: Sample) => number;
-  max: number;
+  series: Series[];
+  /** Fixed top of the y-axis (100 for %); unset = fit the data. */
+  max?: number;
   format: (v: number) => string;
 }) {
-  const values = samples.map(pick);
-  const pts = path(values, max);
-  const { idx, onMove, onLeave } = useHover(values.length);
+  const range = useMonitor((s) => s.range);
+  const span = range * 1000;
+  const now = samples.at(-1)?.t ?? Date.now();
+  const t0 = now - span;
+  // One sample before the window keeps the line running into the left edge.
+  const first = Math.max(0, samples.findIndex((s) => s.t >= t0) - 1);
+  const vis = samples.findIndex((s) => s.t >= t0) < 0 ? [] : samples.slice(first);
+  const gap = gapLimit(vis);
+  const max = fixedMax ?? Math.max(1024, ...vis.flatMap((s) => series.map((se) => se.pick(s) ?? 0))) * 1.15;
+  const x = (t: number) => Math.max(0, ((t - t0) / span) * W);
+  const y = (v: number) => H - 2 - (Math.min(Math.max(v, 0), max) / max) * (H - 6);
   const id = useMemo(() => `g${Math.random().toString(36).slice(2)}`, []);
-  const cur = idx ?? values.length - 1;
-  if (values.length < 2) return <div className="h-16 rounded-md bg-ov/[0.03]" />;
-  const line = pts.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`).join("");
+  const [hover, setHover] = useState<number | null>(null);
+
+  const segments = (pick: Series["pick"]) => {
+    const segs: [number, number][][] = [];
+    let cur: [number, number][] = [];
+    let prevT = 0;
+    for (const s of vis) {
+      const v = pick(s);
+      if (v == null || (cur.length && s.t - prevT > gap)) {
+        if (cur.length) segs.push(cur);
+        cur = [];
+      }
+      if (v != null) cur.push([x(s.t), y(v)]);
+      prevT = s.t;
+    }
+    if (cur.length) segs.push(cur);
+    return segs;
+  };
+  const line = (seg: [number, number][]) => seg.map(([px, py], i) => `${i ? "L" : "M"}${px.toFixed(1)},${py.toFixed(1)}`).join("");
+
+  const onMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const tp = t0 + ((e.clientX - r.left) / r.width) * span;
+    let best = -1;
+    let dist = Number.POSITIVE_INFINITY;
+    vis.forEach((s, i) => {
+      const d = Math.abs(s.t - tp);
+      if (d < dist) (dist = d), (best = i);
+    });
+    setHover(best >= 0 && dist <= gap / 2 ? best : null);
+  };
+
+  if (vis.length < 2) return <div className="h-16 rounded-md bg-ov/[0.03]" />;
+  const h = hover !== null && hover < vis.length ? vis[hover] : null;
+  const last = vis.at(-1)!;
+  const inRange = vis.filter((s) => s.t >= t0);
+  const stat = (pick: Series["pick"]) => {
+    const v = inRange.map(pick).filter((n): n is number => n != null);
+    return v.length ? { avg: v.reduce((a, b) => a + b, 0) / v.length, peak: Math.max(...v) } : null;
+  };
+  const single = series.length === 1;
+  const st = single ? stat(series[0].pick) : null;
+
   return (
     <div className="grid gap-1">
-      <div className="flex items-baseline justify-between text-[10.5px] text-muted-foreground tabular-nums">
-        <span className="text-[12px] font-medium text-foreground">{format(values[cur])}</span>
-        <span>{idx !== null ? ago(samples[cur].t) : tr("last 2 min")}</span>
+      <div className="flex min-w-0 items-baseline gap-3 text-[10.5px] text-muted-foreground tabular-nums">
+        {single ? (
+          <span className="text-[12px] font-medium text-foreground">{format(series[0].pick(h ?? last) ?? 0)}</span>
+        ) : (
+          series.map((s) => (
+            <span key={s.label} className="flex items-center gap-1 text-[11px]">
+              <span className="h-0.5 w-3 rounded-full" style={{ background: s.color }} />
+              <span>{s.label}</span>
+              <span className="font-medium text-foreground">{format(s.pick(h ?? last) ?? 0)}</span>
+            </span>
+          ))
+        )}
+        <span className="ml-auto truncate">
+          {h ? clock(h.t) : st ? tr("avg {0} · peak {1}", { 0: format(st.avg), 1: format(st.peak) }) : ""}
+        </span>
       </div>
-      <svg
-        viewBox={`0 0 ${W} ${H}`}
-        preserveAspectRatio="none"
-        className="h-16 w-full cursor-crosshair overflow-visible"
-        onPointerMove={onMove}
-        onPointerLeave={onLeave}
-      >
+      <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="h-16 w-full cursor-crosshair overflow-visible" onPointerMove={onMove} onPointerLeave={() => setHover(null)}>
         <defs>
           <linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stopColor="var(--primary)" stopOpacity="0.28" />
-            <stop offset="1" stopColor="var(--primary)" stopOpacity="0" />
+            <stop offset="0" stopColor={series[0].color} stopOpacity="0.28" />
+            <stop offset="1" stopColor={series[0].color} stopOpacity="0" />
           </linearGradient>
         </defs>
         {[0.25, 0.5, 0.75].map((g) => (
-          <line key={g} x1="0" x2={W} y1={H * g} y2={H * g} stroke="var(--ov)" strokeOpacity="0.06" vectorEffect="non-scaling-stroke" />
+          <line key={`h${g}`} x1="0" x2={W} y1={H * g} y2={H * g} stroke="var(--ov)" strokeOpacity="0.06" vectorEffect="non-scaling-stroke" />
         ))}
-        <path d={`${line}L${W},${H}L0,${H}Z`} fill={`url(#${id})`} />
-        <path d={line} fill="none" stroke="var(--primary)" strokeWidth="2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
-        {idx !== null && (
+        {[0.25, 0.5, 0.75].map((g) => (
+          <line key={`v${g}`} x1={W * g} x2={W * g} y1="0" y2={H} stroke="var(--ov)" strokeOpacity="0.04" vectorEffect="non-scaling-stroke" />
+        ))}
+        {series.map((s, si) =>
+          segments(s.pick).map((seg, k) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: segments in time order
+            <g key={`${s.label}${k}`}>
+              {single && seg.length > 1 && <path d={`${line(seg)}L${seg.at(-1)![0]},${H}L${seg[0][0]},${H}Z`} fill={`url(#${id})`} />}
+              <path d={line(seg)} fill="none" stroke={s.color} strokeWidth="2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" opacity={si ? 0.9 : 1} />
+            </g>
+          )),
+        )}
+        {h && (
           <>
-            <line x1={pts[idx][0]} x2={pts[idx][0]} y1="0" y2={H} stroke="var(--ov)" strokeOpacity="0.3" vectorEffect="non-scaling-stroke" />
-            <circle cx={pts[idx][0]} cy={pts[idx][1]} r="3.5" fill="var(--primary)" stroke="var(--surface)" strokeWidth="2" vectorEffect="non-scaling-stroke" />
+            <line x1={x(h.t)} x2={x(h.t)} y1="0" y2={H} stroke="var(--ov)" strokeOpacity="0.3" vectorEffect="non-scaling-stroke" />
+            {series.map((s) => {
+              const v = s.pick(h);
+              return v == null ? null : (
+                <circle key={s.label} cx={x(h.t)} cy={y(v)} r="3.5" fill={s.color} stroke="var(--surface)" strokeWidth="2" vectorEffect="non-scaling-stroke" />
+              );
+            })}
           </>
         )}
       </svg>
+      <div className="flex justify-between text-[9.5px] text-muted-foreground/70 tabular-nums">
+        <span>−{rangeLabel(range)}</span>
+        <span>−{rangeLabel(range / 2)}</span>
+        <span>{tr("now")}</span>
+      </div>
     </div>
   );
 }
 
-function NetChart({ samples }: { samples: Sample[] }) {
-  const rx = samples.map((s) => s.rx);
-  const tx = samples.map((s) => s.tx);
-  const max = Math.max(1024, ...rx, ...tx) * 1.15;
-  const { idx, onMove, onLeave } = useHover(samples.length);
-  const cur = idx ?? samples.length - 1;
-  if (samples.length < 2) return <div className="h-16 rounded-md bg-ov/[0.03]" />;
-  const toLine = (v: number[]) => path(v, max).map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`).join("");
-  const series = [
-    { label: tr("Down"), values: rx, color: "var(--primary)" },
-    { label: tr("Up"), values: tx, color: "var(--term-magenta)" },
-  ];
+/** 1 / 5 / 15 min for every chart. */
+function RangePicker() {
+  const range = useMonitor((s) => s.range);
   return (
-    <div className="grid gap-1">
-      <div className="flex items-center gap-3 text-[11px] tabular-nums">
-        {series.map((s) => (
-          <span key={s.label} className="flex items-center gap-1">
-            <span className="h-0.5 w-3 rounded-full" style={{ background: s.color }} />
-            <span className="text-muted-foreground">{s.label}</span>
-            <span className="font-medium">{fmtRate(s.values[cur])}</span>
-          </span>
-        ))}
-        <span className="ml-auto text-[10.5px] text-muted-foreground">{idx !== null ? ago(samples[cur].t) : ""}</span>
-      </div>
-      <svg
-        viewBox={`0 0 ${W} ${H}`}
-        preserveAspectRatio="none"
-        className="h-16 w-full cursor-crosshair overflow-visible"
-        onPointerMove={onMove}
-        onPointerLeave={onLeave}
-      >
-        {[0.25, 0.5, 0.75].map((g) => (
-          <line key={g} x1="0" x2={W} y1={H * g} y2={H * g} stroke="var(--ov)" strokeOpacity="0.06" vectorEffect="non-scaling-stroke" />
-        ))}
-        {series.map((s) => (
-          <path key={s.label} d={toLine(s.values)} fill="none" stroke={s.color} strokeWidth="2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
-        ))}
-        {idx !== null && (
-          <line x1={(idx / Math.max(samples.length - 1, 1)) * W} x2={(idx / Math.max(samples.length - 1, 1)) * W} y1="0" y2={H} stroke="var(--ov)" strokeOpacity="0.3" vectorEffect="non-scaling-stroke" />
-        )}
-      </svg>
+    <div className="flex shrink-0 gap-0.5 rounded-md bg-inset p-0.5">
+      {RANGES.map((r) => (
+        <button
+          key={r}
+          type="button"
+          onClick={() => setRange(r)}
+          className={cn(
+            "h-5 rounded px-1.5 text-[10.5px] tabular-nums transition-colors",
+            range === r ? "bg-ov/[0.1] text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
+          )}
+        >
+          {rangeLabel(r)}
+        </button>
+      ))}
     </div>
+  );
+}
+
+const pctFmt = (v: number) => `${v.toFixed(0)}%`;
+const PRIMARY = "var(--primary)";
+const SECOND = "var(--term-magenta)";
+
+function UsageChart({ samples, pick }: { samples: Sample[]; pick: Series["pick"] }) {
+  return <TimeChart samples={samples} series={[{ label: "", color: PRIMARY, pick }]} max={100} format={pctFmt} />;
+}
+
+function NetChart({ samples }: { samples: Sample[] }) {
+  return (
+    <TimeChart
+      samples={samples}
+      series={[
+        { label: tr("Down"), color: PRIMARY, pick: (s) => s.rx },
+        { label: tr("Up"), color: SECOND, pick: (s) => s.tx },
+      ]}
+      format={fmtRate}
+    />
+  );
+}
+
+function DiskIoChart({ samples }: { samples: Sample[] }) {
+  return (
+    <TimeChart
+      samples={samples}
+      series={[
+        { label: tr("Read"), color: PRIMARY, pick: (s) => s.diskR ?? null },
+        { label: tr("Write"), color: SECOND, pick: (s) => s.diskW ?? null },
+      ]}
+      format={fmtRate}
+    />
   );
 }

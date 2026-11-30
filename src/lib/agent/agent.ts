@@ -15,6 +15,7 @@ import { useApp } from "@/store/app";
 const kbOn = () => useApp.getState().settings.agentsBoard;
 import { proxyUrl } from "@/lib/proxy-url";
 import { atPrompt, isReadOnly, keysToBytes, readScreen, runCommand, truncate } from "./terminal";
+import { FILE_TOOL_NAMES, FILE_TOOLS, fileAction, fileWhere } from "./files";
 import { tr } from "@/lib/i18n";
 import { ensureKb, KB_TOOL_NAMES, kbPrompt, kbToolLabel, kbTools, runKbTool } from "@/lib/kb";
 
@@ -182,7 +183,7 @@ const TOOLS: LlmToolDef[] = [
   },
 ];
 
-function systemPrompt(s: TermSession, autonomy: AgentAutonomy, title: string, subtitle: string) {
+function systemPrompt(s: TermSession, autonomy: AgentAutonomy, title: string, subtitle: string, cwd: string | null, files: boolean) {
   const src = s.source;
   const where =
     src.kind === "local"
@@ -192,9 +193,9 @@ function systemPrompt(s: TermSession, autonomy: AgentAutonomy, title: string, su
         : `a serial console (${subtitle})`;
   const mode = {
     suggest:
-      "Mode SUGGEST: run_command only types the command at the prompt without running it; the user decides. Prefer finishing with one well-chosen command typed for them, and explain briefly what it does. read_terminal is fine.",
-    confirm: "Mode CONFIRM: every run_command / send_keys is shown to the user to approve first. If one is declined, adapt or ask.",
-    auto: "Mode AUTO: read-only commands run straight away; anything that changes something is shown to the user to approve first.",
+      "Mode SUGGEST: run_command only types the command at the prompt without running it; the user decides. Prefer finishing with one well-chosen command typed for them, and explain briefly what it does. read_terminal is fine; reading files needs the user's OK; write_file / edit_file are not available — show the change instead.",
+    confirm: "Mode CONFIRM: every run_command / send_keys and every file read or change is shown to the user to approve first. If one is declined, adapt or ask.",
+    auto: "Mode AUTO: read-only commands and file reads run straight away; anything that changes something (including write_file / edit_file) is shown to the user to approve first.",
     full: "Mode FULL AUTO: everything you run goes straight to the terminal without asking. The user trusts you here — still avoid destructive commands they didn't ask for, and say what you changed.",
   }[autonomy];
   return [
@@ -202,6 +203,9 @@ function systemPrompt(s: TermSession, autonomy: AgentAutonomy, title: string, su
     mode,
     "Work in small, safe steps: look before you change things, prefer read-only checks, never run destructive commands (deleting data, restarting services, force pushes…) unless the user clearly asked for exactly that. Don't type passwords or secrets; if a command asks for one, stop and tell the user.",
     "Keep commands non-interactive and bounded. If a command is still running when the tool returns, read_terminal later or interrupt it with send_keys <C-c> if it is stuck.",
+    files
+      ? `Files: use read_file / list_dir to look at files and write_file / edit_file to create or change them — never cat files into the terminal to read them, and never write files with heredocs, echo >, tee or sed -i (they can hang the shell and are hard to review). The file tools work where the shell runs${src.kind === "ssh" ? " (on the SSH host)" : ""}; relative paths are from the shell's current directory${cwd ? ` (${cwd})` : ""}. Use run_command for everything else (grep / find to search, running programs). If a write fails with permission denied (e.g. a root-owned file), write it to /tmp with write_file and copy it into place with sudo in run_command, or ask the user.`
+      : "",
     "Answer in the user's language. Be brief: a few sentences or a short list; code and commands in backticks or fenced blocks. Don't repeat output the user can already see in the terminal — summarize what matters.",
     kbOn() ? kbPrompt() : "",
   ]
@@ -267,10 +271,13 @@ export async function ask(paneId: string, text: string) {
     if (kbOn()) await ensureKb();
     for (let turn = 0; turn < 30 && !abort.signal.aborted; turn++) {
       const t = useAgent.getState().threads[paneId];
+      const now = useApp.getState().panes[paneId] ?? pane;
+      // Same tool list every turn (a disconnected session just fails the call).
+      const files = now.kind === "ssh" || now.kind === "local";
       const assistant = await callModel(paneId, run, config, {
-        system: systemPrompt(s, t.autonomy, pane.title, pane.subtitle),
+        system: systemPrompt(s, t.autonomy, pane.title, pane.subtitle, now.cwd, files),
         messages: t.messages,
-        tools: kbOn() ? [...TOOLS, ...kbTools()] : TOOLS,
+        tools: [...TOOLS, ...(files ? FILE_TOOLS : []), ...(kbOn() ? kbTools() : [])],
       });
       if (!assistant || abort.signal.aborted) break;
       patchThread(paneId, (th) => ({ messages: [...th.messages, { role: "assistant", content: assistant.blocks }] }));
@@ -421,6 +428,45 @@ async function runTool(
     } catch (e) {
       patchStep(paneId, stepId, { state: "error", result: String(e) });
       return res(String(e), true);
+    }
+  }
+
+  if (FILE_TOOL_NAMES.has(call.name)) {
+    const pane = useApp.getState().panes[paneId];
+    const where = pane ? fileWhere(pane) : "The terminal is gone.";
+    const fail = (msg: string, label = String(input.path ?? call.name)) => {
+      addStep(paneId, { kind: "tool", id: stepId, tool: call.name, label, state: "error", result: msg });
+      return res(msg, true);
+    };
+    if (typeof where === "string") return fail(where);
+    let action: Awaited<ReturnType<typeof fileAction>>;
+    try {
+      action = await fileAction(where, call.name, input);
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
+    if (action.writes && autonomy === "suggest")
+      return fail("Suggest mode: files aren't changed. Show the change to the user instead (a short diff or the new content).", action.label);
+    addStep(paneId, { kind: "tool", id: stepId, tool: call.name, label: action.label, state: "pending", result: action.preview });
+    const ask = autonomy === "full" ? false : autonomy === "auto" ? action.writes : true;
+    if (ask) {
+      const a = await approve(paneId, stepId, action.label);
+      if (!a.ok) {
+        patchStep(paneId, stepId, { state: "declined" });
+        return res(`The user declined${a.why && a.why !== "stopped" ? `: ${a.why}` : "."}`, true);
+      }
+    }
+    if (signal.aborted) return res("Stopped by the user.", true);
+    patchStep(paneId, stepId, { state: "running" });
+    try {
+      const out = await action.run();
+      // Changes keep their diff as the result; reads show what was read.
+      patchStep(paneId, stepId, { state: "done", result: action.writes ? (action.preview ?? out) : out });
+      return res(out);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      patchStep(paneId, stepId, { state: "error", result: msg });
+      return res(msg, true);
     }
   }
 

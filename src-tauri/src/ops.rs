@@ -1,5 +1,6 @@
 //! Quick-ops tools for the side panels: listening ports, and a runner for docker /
-//! podman / kubectl — on this computer or, for SSH sessions, on the server.
+//! podman / containerd (nerdctl, crictl) / kubectl — on this computer or, for SSH
+//! sessions, on the server.
 
 use std::time::Duration;
 
@@ -22,10 +23,12 @@ pub struct RunOutput {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
+    /// It ran through `sudo -n` (commands typed into the terminal need sudo too).
+    pub sudo: bool,
 }
 
-/// Programs the panels may run. Anything else is refused.
-const TOOLS: &[&str] = &["docker", "podman", "kubectl"];
+/// Programs the panels may run. Anything else is refused. nerdctl / crictl: containerd.
+const TOOLS: &[&str] = &["docker", "podman", "nerdctl", "crictl", "kubectl"];
 
 // ------------------------------------------------------------------ ports
 
@@ -196,19 +199,64 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-/// Run `tool args…` locally (no shell) or on the SSH session's server.
+/// Container tools that usually need root (containerd's socket, a docker socket you're not
+/// in the group for). Refused for lack of rights, they're retried with `sudo -n`.
+const ROOT_TOOLS: &[&str] = &["docker", "podman", "nerdctl", "crictl"];
+
+/// (machine, tool) pairs that needed sudo: later calls go straight to it.
+static NEEDS_SUDO: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn denied(o: &RunOutput) -> bool {
+    o.code != 0 && {
+        let e = o.stderr.to_lowercase();
+        e.contains("permission denied") || e.contains("must be run as root") || e.contains("are you trying to connect to a tls-enabled")
+            || e.contains("operation not permitted") || e.contains("access is denied") || e.contains("rootless")
+    }
+}
+
+/// Run `tool args…` locally (no shell) or on the SSH session's server. Container tools
+/// refused for lack of rights are retried with `sudo -n` (never asks for a password).
 pub async fn run(sessions: &Sessions, session_id: Option<&str>, tool: &str, args: &[String]) -> anyhow::Result<RunOutput> {
     anyhow::ensure!(TOOLS.contains(&tool), "{tool} is not allowed here");
+    let can_sudo = ROOT_TOOLS.contains(&tool) && (session_id.is_some() || !cfg!(windows));
+    let key = format!("{}:{tool}", session_id.unwrap_or("local"));
+    if can_sudo && NEEDS_SUDO.lock().contains(&key) {
+        return run_as(sessions, session_id, tool, args, true).await;
+    }
+    let out = run_as(sessions, session_id, tool, args, false).await?;
+    if !can_sudo || !denied(&out) {
+        return Ok(out);
+    }
+    let mut again = run_as(sessions, session_id, tool, args, true).await?;
+    let e = again.stderr.to_lowercase();
+    if e.contains("password is required") || e.contains("a terminal is required") || e.contains("sudo: command not found") || e.contains("not in the sudoers") {
+        // No passwordless sudo: say what to do instead of sudo's own message.
+        again.stderr = format!(
+            "{tool} needs root here, and sudo asks for a password. Run as root, allow passwordless sudo for {tool}, or (docker) add your user to the docker group.\n{}",
+            out.stderr.trim()
+        );
+    } else {
+        NEEDS_SUDO.lock().insert(key);
+    }
+    Ok(again)
+}
+
+async fn run_as(sessions: &Sessions, session_id: Option<&str>, tool: &str, args: &[String], sudo: bool) -> anyhow::Result<RunOutput> {
     let timeout = Duration::from_secs(25);
     match session_id {
         Some(id) => {
             let conn = sessions.ssh(id).map_err(anyhow::Error::msg)?;
             let line = std::iter::once(tool.to_string()).chain(args.iter().map(|a| shell_quote(a))).collect::<Vec<_>>().join(" ");
+            let line = if sudo { format!("sudo -n {line}") } else { line };
             let (code, stdout, stderr) = conn.exec_full(&line, timeout).await?;
-            Ok(RunOutput { code, stdout, stderr })
+            Ok(RunOutput { code, stdout, stderr, sudo })
         }
         None => {
-            let mut cmd = command(tool);
+            let mut cmd = if sudo { command("sudo") } else { command(tool) };
+            if sudo {
+                cmd.args(["-n", tool]);
+            }
             cmd.args(args);
             let task = tauri::async_runtime::spawn_blocking(move || cmd.output());
             match tokio::time::timeout(timeout, task).await {
@@ -218,9 +266,10 @@ pub async fn run(sessions: &Sessions, session_id: Option<&str>, tool: &str, args
                         code: o.status.code().unwrap_or(-1),
                         stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
                         stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+                        sudo,
                     }),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        Ok(RunOutput { code: 127, stdout: String::new(), stderr: format!("{tool}: command not found") })
+                        Ok(RunOutput { code: 127, stdout: String::new(), stderr: format!("{tool}: command not found"), sudo })
                     }
                     Err(e) => Err(e.into()),
                 },

@@ -167,6 +167,69 @@ pub async fn rename(sessions: &Sessions, target: FsTarget, from: String, to: Str
     }
 }
 
+/// Biggest file `read_text` loads (the agent reads ranges of it; logs go through `tail`).
+const TEXT_MAX: u64 = 4 * 1024 * 1024;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextFile {
+    pub text: String,
+    /// false: not valid UTF-8 (shown lossily; rewriting it would damage it).
+    pub utf8: bool,
+}
+
+/// A text file for the built-in agent: local or over SFTP. Refuses binary and huge files.
+pub async fn read_text(sessions: &Sessions, target: FsTarget, path: String) -> anyhow::Result<TextFile> {
+    let bytes = match target {
+        FsTarget::Local => {
+            let size = std::fs::metadata(&path)?.len();
+            anyhow::ensure!(size <= TEXT_MAX, "file is too large ({} MB)", size / (1024 * 1024));
+            std::fs::read(&path)?
+        }
+        FsTarget::Ssh { session_id } => {
+            let sftp = sftp_of(sessions, &session_id).await?;
+            let m = sftp.metadata(path.clone()).await?;
+            anyhow::ensure!(!m.is_dir(), "{path} is a directory");
+            let size = m.size.unwrap_or(0);
+            anyhow::ensure!(size <= TEXT_MAX, "file is too large ({} MB)", size / (1024 * 1024));
+            sftp.read(path).await?
+        }
+    };
+    anyhow::ensure!(!bytes[..bytes.len().min(8192)].contains(&0), "binary file");
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => TextFile { text, utf8: true },
+        Err(e) => TextFile { text: String::from_utf8_lossy(e.as_bytes()).into_owned(), utf8: false },
+    })
+}
+
+/// Create or overwrite a text file (missing parent folders are created). Over SFTP the
+/// file is rewritten in place, so its owner and permissions stay.
+pub async fn write_text(sessions: &Sessions, target: FsTarget, path: String, text: String) -> anyhow::Result<()> {
+    match target {
+        FsTarget::Local => crate::proc::write_text(&path, &text),
+        FsTarget::Ssh { session_id } => {
+            let sftp = sftp_of(sessions, &session_id).await?;
+            if let Some(dir) = remote_parent(&path) {
+                mkdir_remote_all(&sftp, &dir).await?;
+            }
+            let mut f = sftp.create(path).await?;
+            f.write_all(text.as_bytes()).await?;
+            f.shutdown().await?;
+            Ok(())
+        }
+    }
+}
+
+async fn mkdir_remote_all(sftp: &SftpSession, dir: &str) -> anyhow::Result<()> {
+    if sftp.try_exists(dir).await? {
+        return Ok(());
+    }
+    if let Some(parent) = remote_parent(dir) {
+        Box::pin(mkdir_remote_all(sftp, &parent)).await?;
+    }
+    Ok(sftp.create_dir(dir).await?)
+}
+
 /// Delete entries. Local: moved to the Recycle Bin / Trash. Remote: permanent,
 /// directories are removed recursively.
 pub async fn remove(sessions: &Sessions, target: FsTarget, paths: Vec<String>) -> anyhow::Result<()> {

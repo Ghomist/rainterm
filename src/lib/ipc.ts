@@ -13,6 +13,8 @@ export interface RunOutput {
   code: number;
   stdout: string;
   stderr: string;
+  /** Ran through `sudo -n` (container tools that needed root). */
+  sudo?: boolean;
 }
 
 export interface ShellSpec {
@@ -338,7 +340,7 @@ export const ipc = {
   portsList: (sessionId: string | null) => invoke<PortEntry[]>("ports_list", { sessionId }),
   /** Fixed read-only queries for the server panels (see src-tauri/src/ops.rs `Query`). */
   opsQuery: (sessionId: string | null, query: { kind: string } & Record<string, unknown>) => invoke<string>("ops_query", { sessionId, query }),
-  opsRun: (sessionId: string | null, tool: "docker" | "podman" | "kubectl", args: string[]) =>
+  opsRun: (sessionId: string | null, tool: "docker" | "podman" | "nerdctl" | "crictl" | "kubectl", args: string[]) =>
     invoke<RunOutput>("ops_run", { sessionId, tool, args }),
   sshForwardAdd: (sessionId: string, localPort: number, remoteHost: string, remotePort: number) =>
     invoke<number>("ssh_forward_add", { sessionId, localPort, remoteHost, remotePort }),
@@ -403,6 +405,8 @@ export const ipc = {
 
   fsHome: (target: FsTarget) => invoke<string>("fs_home", { target }),
   fsList: (target: FsTarget, path: string) => invoke<FsListing>("fs_list", { target, path }),
+  fsReadText: (target: FsTarget, path: string) => invoke<{ text: string; utf8: boolean }>("fs_read_text", { target, path }),
+  fsWriteText: (target: FsTarget, path: string, text: string) => invoke<void>("fs_write_text", { target, path, text }),
   fsMkdir: (target: FsTarget, path: string) => invoke<void>("fs_mkdir", { target, path }),
   fsRename: (target: FsTarget, from: string, to: string) =>
     invoke<void>("fs_rename", { target, from, to }),
