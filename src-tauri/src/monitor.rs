@@ -30,6 +30,13 @@ pub struct Snapshot {
     pub net_tx: f64,
     pub procs: Vec<Proc>,
     pub gpus: Vec<Gpu>,
+    /// Average current core clock, MHz (Linux / sysinfo).
+    pub cpu_mhz: Option<f32>,
+    /// Highest clock the CPU may run at, MHz (Linux cpufreq).
+    pub cpu_mhz_max: Option<f32>,
+    /// The CPU was slowed down for heat since the previous sample (Linux thermal_throttle
+    /// counters, Intel). None: not reported here.
+    pub cpu_throttled: Option<bool>,
 }
 
 #[derive(Serialize, Clone)]
@@ -76,6 +83,35 @@ pub struct Gpu {
     pub power: Option<f32>,
     /// npu-smi health ("OK", "Warning", "Alarm", "Critical"…).
     pub health: Option<String>,
+    /// Watts the card may draw (its power cap).
+    pub power_limit: Option<f32>,
+    /// SM clock now / at most, MHz.
+    pub clock: Option<f32>,
+    pub clock_max: Option<f32>,
+    /// Why it runs slower right now: "thermal", "power", "hw" (nvidia-smi).
+    pub throttle: Vec<&'static str>,
+}
+
+/// nvidia-smi fields, richest first; older drivers that reject a field get the basic set.
+const NV_FULL: &str =
+    "name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.sm,clocks.max.sm,clocks_throttle_reasons.active";
+const NV_BASIC: &str = "name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw";
+
+/// NVML clock-event bits → reasons worth showing: temperature (software / hardware
+/// thermal slowdown), power (software power cap, power brake), other hardware slowdown.
+fn throttle_reasons(field: &str) -> Vec<&'static str> {
+    let Ok(v) = u64::from_str_radix(field.trim().trim_start_matches("0x"), 16) else { return Vec::new() };
+    let mut r = Vec::new();
+    if v & (0x20 | 0x40) != 0 {
+        r.push("thermal");
+    }
+    if v & (0x04 | 0x80) != 0 {
+        r.push("power");
+    }
+    if v & 0x08 != 0 && r.is_empty() {
+        r.push("hw");
+    }
+    r
 }
 
 // ------------------------------------------------------------------ local
@@ -88,6 +124,8 @@ struct Local {
     last_net: Instant,
     nvidia_smi: Option<bool>,
     npu_smi: Option<bool>,
+    /// Last thermal throttle count (Linux).
+    throttle: Option<u64>,
 }
 
 /// The sampler lives on one dedicated thread: CPU usage needs consecutive samples
@@ -109,6 +147,7 @@ static WORKER: LazyLock<Mutex<std::sync::mpsc::Sender<std::sync::mpsc::Sender<Sn
                     nvidia_smi: None,
                     // Ascend cards only exist on Linux hosts.
                     npu_smi: if cfg!(target_os = "linux") { None } else { Some(false) },
+                    throttle: None,
                 };
                 while let Ok(reply) = rx.recv() {
                     let _ = reply.send(sample(&mut l));
@@ -245,13 +284,32 @@ fn sample(l: &mut Local) -> Snapshot {
                     temp: None,
                     power: None,
                     health: None,
+                    power_limit: None,
+                    clock: None,
+                    clock_max: None,
+                    throttle: Vec::new(),
                 })
                 .collect();
         }
     }
 
     let load = System::load_average().ok();
+    // Clock: only meaningful on Linux (Windows reports the base clock, always).
+    let linux = cfg!(target_os = "linux");
+    let cpu_mhz = (linux && !l.sys.cpus().is_empty())
+        .then(|| l.sys.cpus().iter().map(|c| c.frequency() as f32).sum::<f32>() / l.sys.cpus().len() as f32)
+        .filter(|m| *m > 0.0);
+    let count = if linux { throttle_count_local() } else { None };
+    let cpu_throttled = match (l.throttle, count) {
+        (Some(a), Some(b)) => Some(b > a),
+        (None, Some(_)) => Some(false),
+        _ => None,
+    };
+    l.throttle = count;
     Snapshot {
+        cpu_mhz,
+        cpu_mhz_max: if linux { mhz_max_local() } else { None },
+        cpu_throttled,
         host: System::host_name().unwrap_or_default(),
         os: System::long_os_version().unwrap_or_default(),
         uptime: System::uptime().unwrap_or(0),
@@ -272,40 +330,66 @@ fn sample(l: &mut Local) -> Snapshot {
 }
 
 fn nvidia_smi() -> Option<Vec<Gpu>> {
-    let mut cmd = std::process::Command::new("nvidia-smi");
-    cmd.args([
-        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
-        "--format=csv,noheader,nounits",
-    ]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    for fields in [NV_FULL, NV_BASIC] {
+        let mut cmd = std::process::Command::new("nvidia-smi");
+        cmd.args([format!("--query-gpu={fields}").as_str(), "--format=csv,noheader,nounits"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let out = cmd.output().ok()?;
+        if out.status.success() {
+            let gpus = parse_nvidia(&String::from_utf8_lossy(&out.stdout));
+            return (!gpus.is_empty()).then_some(gpus);
+        }
     }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let gpus = parse_nvidia(&String::from_utf8_lossy(&out.stdout));
-    (!gpus.is_empty()).then_some(gpus)
+    None
 }
 
+/// CSV rows of NV_FULL or NV_BASIC ("[N/A]" / "[Not Supported]" cells are just missing).
 fn parse_nvidia(text: &str) -> Vec<Gpu> {
     text.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split(',').map(str::trim).collect();
+            let num = |i: usize| f.get(i).and_then(|p| p.parse::<f32>().ok());
             (f.len() >= 5).then(|| Gpu {
                 kind: "gpu",
                 name: f[0].to_string(),
-                util: f[1].parse().ok(),
+                util: num(1),
                 mem_used: f[2].parse::<u64>().ok().map(|m| m * 1024 * 1024),
                 mem_total: f[3].parse::<u64>().ok().map(|m| m * 1024 * 1024),
-                temp: f[4].parse().ok(),
-                power: f.get(5).and_then(|p| p.parse().ok()),
+                temp: num(4),
+                power: num(5),
                 health: None,
+                power_limit: num(6),
+                clock: num(7),
+                clock_max: num(8),
+                throttle: f.get(9).map(|x| throttle_reasons(x)).unwrap_or_default(),
             })
         })
         .collect()
+}
+
+/// Sum of Linux's per-CPU thermal throttle counters (Intel); grows while it throttles.
+fn throttle_count_local() -> Option<u64> {
+    let mut sum = 0u64;
+    let mut any = false;
+    for e in std::fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
+        let dir = e.path().join("thermal_throttle");
+        for f in ["core_throttle_count", "package_throttle_count"] {
+            if let Some(n) = std::fs::read_to_string(dir.join(f)).ok().and_then(|s| s.trim().parse::<u64>().ok()) {
+                sum += n;
+                any = true;
+            }
+        }
+    }
+    any.then_some(sum)
+}
+
+fn mhz_max_local() -> Option<f32> {
+    let khz: f32 = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq").ok()?.trim().parse().ok()?;
+    Some(khz / 1000.0)
 }
 
 // ------------------------------------------------------------------ Ascend NPU (npu-smi)
@@ -413,6 +497,10 @@ fn parse_npu(text: &str) -> NpuInfo {
                 temp,
                 power,
                 health: Some(health),
+                power_limit: None,
+                clock: None,
+                clock_max: None,
+                throttle: Vec::new(),
             });
         } else if first.len() >= 2 && first[0].parse::<u32>().is_ok() && !cells[1].is_empty() && cells[1].chars().all(|c| c.is_ascii_alphabetic()) {
             // NPU row: id + model | health | power temp hugepages
@@ -441,7 +529,10 @@ echo '##ps'; ps -eo pid,pcpu,rss,user:16,comm:24,args --sort=-pcpu 2>/dev/null |
 echo '##psmem'; ps -eo pid,pcpu,rss,user:16,comm:24,args --sort=-rss 2>/dev/null | head -61; \
 echo '##gpuapps'; nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null; \
 echo '##diskstats'; cat /proc/diskstats; \
-echo '##gpu'; nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null; \
+echo '##gpu'; command -v nvidia-smi >/dev/null 2>&1 && { nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.sm,clocks.max.sm,clocks_throttle_reasons.active --format=csv,noheader,nounits 2>/dev/null \
+  || nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null; }; \
+echo '##mhz'; awk -F: '/^cpu MHz/ {s+=$2; n++} END {if (n) print s/n}' /proc/cpuinfo 2>/dev/null; cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq 2>/dev/null; \
+echo '##throttle'; cat /sys/devices/system/cpu/cpu*/thermal_throttle/*_throttle_count 2>/dev/null | awk '{s+=$1; n++} END {if (n) print s}'; \
 echo '##npu'; for n in npu-smi /usr/local/sbin/npu-smi /usr/local/bin/npu-smi; do command -v $n >/dev/null 2>&1 && { $n info 2>/dev/null; break; }; done; \
 echo '##end'";
 
@@ -451,6 +542,7 @@ struct Prev {
     net: (u64, u64),
     disk: HashMap<String, (u64, u64)>, // device -> (sectors read, sectors written)
     at: Option<Instant>,
+    throttle: Option<u64>,
 }
 
 static PREV: LazyLock<Mutex<HashMap<String, Prev>>> = LazyLock::new(Default::default);
@@ -651,6 +743,18 @@ fn parse_remote(text: &str, prev: &mut Prev) -> Snapshot {
 
     snap.gpus = parse_nvidia(&get("gpu").join("\n"));
     snap.gpus.extend(npu.devices);
+
+    // CPU clock: average now (MHz), then cpufreq's maximum (kHz).
+    let mhz = get("mhz");
+    snap.cpu_mhz = mhz.first().and_then(|l| l.trim().parse::<f32>().ok()).filter(|m| *m > 0.0);
+    snap.cpu_mhz_max = mhz.get(1).and_then(|l| l.trim().parse::<f32>().ok()).map(|k| k / 1000.0);
+    let count = get("throttle").first().and_then(|l| l.trim().parse::<u64>().ok());
+    snap.cpu_throttled = match (prev.throttle, count) {
+        (Some(a), Some(b)) => Some(b > a),
+        (None, Some(_)) => Some(false),
+        _ => None,
+    };
+    prev.throttle = count;
     snap
 }
 
@@ -699,6 +803,34 @@ mod tests {
 | 1       2                   | 0000:00:0F.0    | 5            100  / 21527                            |
 +=============================+=================+======================================================+
 ";
+
+    #[test]
+    fn parses_nvidia_throttle() {
+        let g = parse_nvidia(
+            "NVIDIA A100, 98, 30000, 40960, 84, 398.5, 400.00, 1110, 1410, 0x0000000000000004\n\
+             NVIDIA A100, 50, 1000, 40960, 91, 200.1, 400.00, 900, 1410, 0x0000000000000060\n\
+             Tesla T4, 55, 1000, 15000, 60, [N/A]\n",
+        );
+        assert_eq!(g.len(), 3);
+        assert_eq!(g[0].throttle, vec!["power"]);
+        assert_eq!(g[0].power_limit, Some(400.0));
+        assert_eq!((g[0].clock, g[0].clock_max), (Some(1110.0), Some(1410.0)));
+        assert_eq!(g[1].throttle, vec!["thermal"]);
+        assert!(g[2].throttle.is_empty() && g[2].power.is_none() && g[2].clock.is_none());
+        assert!(throttle_reasons("0x0000000000000001").is_empty()); // idle is not throttling
+        assert_eq!(throttle_reasons("0x0000000000000008"), vec!["hw"]);
+    }
+
+    #[test]
+    fn remote_cpu_clock_and_throttle() {
+        let mut prev = Prev::default();
+        let with = |n: u64| SAMPLE.replace("##end", &format!("##mhz\n2400.5\n3500000\n##throttle\n{n}\n##end"));
+        let a = parse_remote(&with(10), &mut prev);
+        assert_eq!((a.cpu_mhz, a.cpu_mhz_max, a.cpu_throttled), (Some(2400.5), Some(3500.0), Some(false)));
+        assert_eq!(parse_remote(&with(10), &mut prev).cpu_throttled, Some(false));
+        assert_eq!(parse_remote(&with(14), &mut prev).cpu_throttled, Some(true));
+        assert_eq!(parse_remote(SAMPLE, &mut Prev::default()).cpu_throttled, None);
+    }
 
     #[test]
     fn parses_npu_smi() {

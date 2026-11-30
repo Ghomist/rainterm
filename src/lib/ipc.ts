@@ -86,6 +86,11 @@ export interface MonitorSnapshot {
   netTx: number;
   procs: MonitorProc[];
   gpus: MonitorGpu[];
+  /** Average core clock now / the most it may run at, MHz (Linux). */
+  cpuMhz: number | null;
+  cpuMhzMax: number | null;
+  /** Slowed down for heat since the last sample (Linux, Intel); null = not reported. */
+  cpuThrottled: boolean | null;
 }
 
 /** A GPU, or a Huawei Ascend NPU (kind "npu": util = AI Core usage). */
@@ -98,6 +103,13 @@ export interface MonitorGpu {
   temp: number | null;
   power: number | null;
   health: string | null;
+  /** Power cap, W. */
+  powerLimit: number | null;
+  /** SM clock now / max, MHz. */
+  clock: number | null;
+  clockMax: number | null;
+  /** Why it's slowed down right now (nvidia-smi). */
+  throttle: ("thermal" | "power" | "hw")[];
 }
 
 export interface SshConfigHost {

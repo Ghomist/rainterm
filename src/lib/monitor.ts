@@ -5,13 +5,37 @@
 import { create } from "zustand";
 import { ipc, type MonitorSnapshot } from "./ipc";
 
+/** One GPU / NPU at one moment (null: the device doesn't report it). */
+export interface DevSample {
+  util: number | null;
+  /** Bytes used. */
+  mem: number | null;
+  temp: number | null;
+  power: number | null;
+  clock: number | null;
+  /** Slowed down at this moment: "thermal" | "power" | "hw". */
+  throttle: Throttle | null;
+}
+
+export type Throttle = "thermal" | "power" | "hw";
+
 export interface Sample {
   t: number;
   cpu: number;
+  /** Average core clock, MHz (Linux). */
+  mhz: number | null;
+  /** The CPU was slowed for heat during this sample. */
+  cpuThrottle: Throttle | null;
+  /** Per logical core, 0..100. */
+  cores: number[];
+  /** 1-minute load average (Linux / macOS). */
+  load: number | null;
   mem: number; // 0..100
+  swap: number | null; // 0..100, null without swap
   rx: number;
   tx: number;
-  gpu: number | null;
+  /** Per GPU / NPU, in the snapshot's order. */
+  devs: DevSample[];
   /** All disks, bytes/s. */
   diskR: number;
   diskW: number;
@@ -39,7 +63,6 @@ function record(key: string, snap: MonitorSnapshot | null, error: string | null)
     let history = prev.history;
     if (snap) {
       const now = Date.now();
-      const gpu = snap.gpus.find((g) => g.util != null)?.util ?? null;
       const io = snap.disks.reduce((a, d) => ({ r: a.r + d.readRate, w: a.w + d.writeRate }), { r: 0, w: 0 });
       const cut = now - KEEP_MS;
       history = [
@@ -47,10 +70,23 @@ function record(key: string, snap: MonitorSnapshot | null, error: string | null)
         {
           t: now,
           cpu: snap.cpu,
+          mhz: snap.cpuMhz ?? null,
+          cpuThrottle: snap.cpuThrottled ? "thermal" : null,
+          cores: snap.cores,
+          load: snap.load?.[0] ?? null,
           mem: snap.memTotal ? (snap.memUsed / snap.memTotal) * 100 : 0,
+          swap: snap.swapTotal ? (snap.swapUsed / snap.swapTotal) * 100 : null,
           rx: snap.netRx,
           tx: snap.netTx,
-          gpu,
+          devs: snap.gpus.map((g) => ({
+            util: g.util,
+            mem: g.memUsed,
+            temp: g.temp,
+            power: g.power,
+            clock: g.clock ?? null,
+            // One reason per moment: heat outranks the power cap.
+            throttle: g.throttle?.includes("thermal") ? "thermal" : g.throttle?.includes("power") ? "power" : g.throttle?.length ? "hw" : null,
+          })),
           diskR: io.r,
           diskW: io.w,
         },

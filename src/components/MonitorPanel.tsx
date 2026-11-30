@@ -8,12 +8,13 @@ import {
   ChevronRight,
   AlertCircle,
   ArrowDown,
-  ArrowUp,
+  ChartLine,
   ClipboardCopy,
   Cpu,
   FolderOpen,
   Gpu,
   HardDrive,
+  Maximize2,
   MemoryStick,
   OctagonX,
   X,
@@ -27,11 +28,13 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { PanelHeader, SearchField } from "@/components/ui/panel";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip } from "@/components/ui/tooltip";
 import { ipc, type MonitorDisk, type MonitorGpu, type MonitorProc, type MonitorSnapshot } from "@/lib/ipc";
 import {
+  type DevSample,
   fmtBytes,
   fmtRate,
   fmtUptime,
@@ -40,6 +43,7 @@ import {
   RANGES,
   type Sample,
   setRange,
+  type Throttle,
   useMonitor,
 } from "@/lib/monitor";
 import { confirm, toast } from "@/lib/overlay";
@@ -240,51 +244,201 @@ function Empty({ text, error }: { text: string; error?: boolean }) {
 
 // ------------------------------------------------------------------ tabs
 
+/** "GPU 0", "NPU 1"… numbered per kind; no number when there's just one of that kind. */
+function devTitles(gpus: MonitorGpu[]) {
+  const seen = { gpu: 0, npu: 0 };
+  return gpus.map((g) => {
+    const n = seen[g.kind]++;
+    const several = gpus.filter((x) => x.kind === g.kind).length > 1;
+    const base = g.kind === "npu" ? tr("NPU") : tr("GPU");
+    return several ? `${base} ${n}` : base;
+  });
+}
+
+const ghz = (mhz: number) => `${(mhz / 1000).toFixed(2)} GHz`;
+const devPick = (i: number, f: keyof DevSample) => (s: Sample) => (s.devs?.[i]?.[f] as number | null | undefined) ?? null;
+const devMarks = (i: number) => (s: Sample) => s.devs?.[i]?.throttle ?? null;
+const cpuMarks = (s: Sample) => s.cpuThrottle ?? null;
+
+/** Like Task Manager's performance list: every resource with its value and recent curve;
+ *  click one for its tab. */
 function Overview({ state, onOpen }: { state: MachineState; onOpen: (t: TabId) => void }) {
   const snap = state.snap!;
   const h = state.history;
   const memPct = pct(snap.memUsed, snap.memTotal);
-  const gpu = snap.gpus[0];
   const rootDisk = snap.disks.find((d) => d.mount === "/" || /^C:/i.test(d.mount)) ?? snap.disks[0];
+  const titles = devTitles(snap.gpus);
+  const io = snap.disks.reduce((a, d) => ({ r: a.r + d.readRate, w: a.w + d.writeRate }), { r: 0, w: 0 });
   return (
-    <>
-      <div className="grid grid-cols-2 gap-1.5">
-        <Tile icon={<Cpu />} label={tr("CPU")} value={`${snap.cpu.toFixed(0)}%`} sub={snap.load ? tr("load {0}", { 0: snap.load.map((l) => l.toFixed(2)).join(" ") }) : tr("{0} cores", { 0: snap.cores.length })} onClick={() => onOpen("cpu")} />
-        <Tile icon={<MemoryStick />} label={tr("Memory")} value={`${memPct.toFixed(0)}%`} sub={`${fmtBytes(snap.memUsed)} / ${fmtBytes(snap.memTotal)}`} onClick={() => onOpen("memory")} />
-        {gpu ? (
-          <Tile icon={<Gpu />} label={gpu.kind === "npu" ? tr("NPU") : tr("GPU")} value={gpu.util != null ? `${gpu.util.toFixed(0)}%` : "–"} sub={gpu.temp != null ? `${gpu.temp.toFixed(0)}°C · ${gpu.name}` : gpu.name} onClick={() => onOpen("gpu")} />
-        ) : (
-          <Tile icon={<ArrowDown />} label={tr("Network")} value={fmtRate(snap.netRx)} sub={`↑ ${fmtRate(snap.netTx)}`} />
-        )}
-        <Tile icon={<HardDrive />} label={tr("Disk")} value={rootDisk ? `${pct(rootDisk.used, rootDisk.total).toFixed(0)}%` : "–"} sub={rootDisk ? tr("{0} free on {1}", { 0: fmtBytes(rootDisk.avail), 1: rootDisk.mount }) : ""} onClick={() => onOpen("disk")} />
+    <div className="grid gap-1.5">
+      <ResourceRow
+        icon={<Cpu />}
+        label={tr("CPU")}
+        value={`${snap.cpu.toFixed(0)}%`}
+        sub={[snap.cpuMhz ? ghz(snap.cpuMhz) : "", snap.load ? tr("load {0}", { 0: snap.load[0].toFixed(2) }) : tr("{0} cores", { 0: snap.cores.length })].filter(Boolean).join(" · ")}
+        throttle={snap.cpuThrottled ? "thermal" : null}
+        onClick={() => onOpen("cpu")}
+      >
+        <TimeChart bare samples={h} series={[{ label: "", color: PRIMARY, pick: (s) => s.cpu }]} max={100} format={pctFmt} marks={cpuMarks} />
+      </ResourceRow>
+      <ResourceRow
+        icon={<MemoryStick />}
+        label={tr("Memory")}
+        value={`${memPct.toFixed(0)}%`}
+        sub={`${fmtBytes(snap.memUsed)} / ${fmtBytes(snap.memTotal)}`}
+        onClick={() => onOpen("memory")}
+      >
+        <TimeChart bare samples={h} series={[{ label: "", color: PRIMARY, pick: (s) => s.mem }]} max={100} format={pctFmt} />
+      </ResourceRow>
+      {snap.gpus.map((g, i) => (
+        <ResourceRow
+          // biome-ignore lint/suspicious/noArrayIndexKey: device index is its identity
+          key={i}
+          icon={<Gpu />}
+          label={titles[i]}
+          value={g.util != null ? `${g.util.toFixed(0)}%` : "–"}
+          sub={[g.memTotal ? `${fmtBytes(g.memUsed ?? 0)} / ${fmtBytes(g.memTotal)}` : "", g.temp != null ? `${g.temp.toFixed(0)}°C` : ""].filter(Boolean).join(" · ") || g.name}
+          tip={g.name}
+          throttle={g.throttle?.includes("thermal") ? "thermal" : g.throttle?.includes("power") ? "power" : g.throttle?.length ? "hw" : null}
+          onClick={() => onOpen("gpu")}
+        >
+          <TimeChart
+            bare
+            samples={h}
+            series={[
+              { label: tr("Usage"), color: PRIMARY, pick: devPick(i, "util") },
+              ...(g.memTotal ? [{ label: tr("Memory"), color: SECOND, pick: (s: Sample) => { const m = devPick(i, "mem")(s); return m == null ? null : (m / g.memTotal!) * 100; } }] : []),
+            ]}
+            max={100}
+            format={pctFmt}
+            marks={devMarks(i)}
+          />
+        </ResourceRow>
+      ))}
+      <ResourceRow icon={<ArrowDown />} label={tr("Network")} value={`↓ ${fmtRate(snap.netRx)}`} sub={`↑ ${fmtRate(snap.netTx)}`}>
+        <TimeChart
+          bare
+          samples={h}
+          series={[
+            { label: tr("Down"), color: PRIMARY, pick: (s) => s.rx },
+            { label: tr("Up"), color: SECOND, pick: (s) => s.tx },
+          ]}
+          format={fmtRate}
+        />
+      </ResourceRow>
+      <ResourceRow
+        icon={<HardDrive />}
+        label={tr("Disk")}
+        value={rootDisk ? `${pct(rootDisk.used, rootDisk.total).toFixed(0)}%` : "–"}
+        sub={`R ${fmtRate(io.r)} · W ${fmtRate(io.w)}`}
+        onClick={() => onOpen("disk")}
+      >
+        <TimeChart
+          bare
+          samples={h}
+          series={[
+            { label: tr("Read"), color: PRIMARY, pick: (s) => s.diskR ?? null },
+            { label: tr("Write"), color: SECOND, pick: (s) => s.diskW ?? null },
+          ]}
+          format={fmtRate}
+        />
+      </ResourceRow>
+    </div>
+  );
+}
+
+function ResourceRow({
+  icon,
+  label,
+  value,
+  sub,
+  tip,
+  throttle,
+  onClick,
+  children,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  value: string;
+  sub: string;
+  tip?: string;
+  throttle?: Throttle | null;
+  onClick?: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={!onClick}
+      title={tip}
+      className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)] items-center gap-3 rounded-lg border border-ov/[0.06] bg-ov/[0.02] px-2.5 py-2 text-left transition-colors enabled:hover:border-ov/[0.12] enabled:hover:bg-ov/[0.05] disabled:cursor-default"
+    >
+      <div className="min-w-0">
+        <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground [&_svg]:size-3.5">
+          {icon}
+          <span className="truncate">{label}</span>
+          {throttle && <ThrottleChip reason={throttle} />}
+        </div>
+        <div className="text-[16px] leading-tight font-semibold tabular-nums">{value}</div>
+        <div className="truncate text-[10.5px] text-muted-foreground tabular-nums">{sub}</div>
       </div>
-      <Card title={tr("CPU")}>
-        <UsageChart samples={h} pick={(s) => s.cpu} />
-      </Card>
-      <Card title={tr("Memory")}>
-        <UsageChart samples={h} pick={(s) => s.mem} />
-      </Card>
-      <Card title={tr("Network")}>
-        <NetChart samples={h} />
-      </Card>
-    </>
+      <div className="pointer-events-none min-w-0">{children}</div>
+    </button>
+  );
+}
+
+function ThrottleChip({ reason }: { reason: Throttle }) {
+  return (
+    <span className={cn("shrink-0 rounded px-1 py-px text-[9.5px] leading-none font-medium", THROTTLE[reason].chip)}>{THROTTLE[reason].short()}</span>
   );
 }
 
 function CpuTab({ state, machine }: { state: MachineState; machine: string }) {
   const snap = state.snap!;
+  const [history, setHistory] = useState(false);
+  const h = state.history;
   return (
     <>
       <Card title={tr("Usage")} detail={snap.cpuName}>
-        <UsageChart samples={state.history} pick={(s) => s.cpu} />
-        <div className="flex justify-between text-[11px] text-muted-foreground tabular-nums">
+        <TimeChart samples={h} series={[{ label: "", color: PRIMARY, pick: (s) => s.cpu }]} max={100} format={pctFmt} marks={cpuMarks} />
+        <div className="flex flex-wrap justify-between gap-x-3 text-[11px] text-muted-foreground tabular-nums">
           <span>{snap.cores.length} {tr("logical cores")}</span>
-          {snap.load && <span>{tr("load")}{" "}{snap.load.map((l) => l.toFixed(2)).join(" · ")}</span>}
+          {snap.cpuMhz != null && (
+            <span>
+              {ghz(snap.cpuMhz)}
+              {snap.cpuMhzMax ? ` / ${ghz(snap.cpuMhzMax)}` : ""}
+            </span>
+          )}
         </div>
       </Card>
-      <Card title={tr("Per core")}>
+      {h.some((s) => s.mhz != null) && (
+        <Card title={tr("Clock")} detail={snap.cpuMhzMax ? tr("max {0}", { 0: ghz(snap.cpuMhzMax) }) : undefined}>
+          <TimeChart
+            samples={h}
+            series={[{ label: "", color: PRIMARY, pick: (s) => s.mhz ?? null }]}
+            max={snap.cpuMhzMax ? snap.cpuMhzMax * 1.05 : undefined}
+            format={ghz}
+            marks={cpuMarks}
+          />
+        </Card>
+      )}
+      {h.some((s) => s.load != null) && (
+        <Card title={tr("Load average")} detail={tr("{0} cores = fully busy", { 0: snap.cores.length })}>
+          <TimeChart samples={h} series={[{ label: "", color: PRIMARY, pick: (s) => s.load ?? null }]} format={(v) => v.toFixed(2)} minMax={snap.cores.length} />
+        </Card>
+      )}
+      <Card
+        title={tr("Per core")}
+        action={
+          <button type="button" onClick={() => setHistory(true)} className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground [&_svg]:size-3.5">
+            <ChartLine /> {tr("History")}
+          </button>
+        }
+      >
         <Cores cores={snap.cores} />
       </Card>
+      <CoreHistoryDialog open={history} onClose={() => setHistory(false)} samples={h} cores={snap.cores.length} />
       <Processes procs={snap.procs} machine={machine} memTotal={snap.memTotal} sortBy="cpu" />
     </>
   );
@@ -292,12 +446,21 @@ function CpuTab({ state, machine }: { state: MachineState; machine: string }) {
 
 function MemoryTab({ state, machine }: { state: MachineState; machine: string }) {
   const snap = state.snap!;
+  const swap = snap.swapTotal > 0;
   return (
     <>
       <Card title={tr("Usage")}>
-        <UsageChart samples={state.history} pick={(s) => s.mem} />
+        <TimeChart
+          samples={state.history}
+          series={[
+            { label: tr("RAM"), color: PRIMARY, pick: (s) => s.mem },
+            ...(swap ? [{ label: tr("Swap"), color: SECOND, pick: (s: Sample) => s.swap ?? null }] : []),
+          ]}
+          max={100}
+          format={pctFmt}
+        />
         <Meter label={tr("RAM")} used={snap.memUsed} total={snap.memTotal} />
-        {snap.swapTotal > 0 && <Meter label={tr("Swap")} used={snap.swapUsed} total={snap.swapTotal} />}
+        {swap && <Meter label={tr("Swap")} used={snap.swapUsed} total={snap.swapTotal} />}
       </Card>
       <Processes procs={snap.procs} machine={machine} memTotal={snap.memTotal} sortBy="mem" />
     </>
@@ -315,50 +478,17 @@ function GpuTab({ state, machine }: { state: MachineState; machine: string }) {
   const snap = state.snap!;
   const gpuProcs = snap.procs.filter((p) => p.gpu != null || p.gpuMem != null);
   const allNpu = snap.gpus.every((g) => g.kind === "npu");
-  // Number each kind on its own: GPU 0, GPU 1, NPU 0…
-  const seen = { gpu: 0, npu: 0 };
+  const titles = devTitles(snap.gpus);
+  const [open, setOpen] = useState<number | null>(null);
   return (
     <>
-      {snap.gpus.map((g, i) => {
-        const npu = g.kind === "npu";
-        const n = seen[g.kind]++;
-        const several = snap.gpus.filter((x) => x.kind === g.kind).length > 1;
-        const title = npu ? (several ? tr("NPU {0}", { 0: n }) : tr("NPU")) : several ? tr("GPU {0}", { 0: n }) : tr("GPU");
-        const sick = g.health && g.health.toUpperCase() !== "OK";
-        return (
-          // biome-ignore lint/suspicious/noArrayIndexKey: device index is its identity
-          <Card key={i} title={title} detail={g.name}>
-            {i === 0 && g.util != null && (
-              <UsageChart samples={state.history} pick={(s) => s.gpu} />
-            )}
-            {i > 0 && g.util != null && <Meter label={npu ? tr("AI Core") : tr("Usage")} used={g.util} total={100} percentOnly />}
-            {g.memTotal != null && g.memUsed != null && g.memTotal > 0 && (
-              <Meter label={npu ? tr("Device memory") : tr("VRAM")} used={g.memUsed} total={g.memTotal} />
-            )}
-            {(g.temp != null || g.power != null || g.health) && (
-              <div className="flex flex-wrap justify-between gap-x-3 text-[11px] text-muted-foreground">
-                {g.temp != null && (
-                  <span>
-                    {tr("Temperature")}{" "}
-                    <span className={cn("tabular-nums text-foreground/85", g.temp > 80 && "text-warning")}>{g.temp.toFixed(0)}°C</span>
-                  </span>
-                )}
-                {g.power != null && (
-                  <span>
-                    {tr("Power")} <span className="tabular-nums text-foreground/85">{g.power.toFixed(0)} W</span>
-                  </span>
-                )}
-                {g.health && (
-                  <span>
-                    {tr("Health")}{" "}
-                    <span className={cn(sick ? "font-medium text-warning" : "text-success")}>{g.health}</span>
-                  </span>
-                )}
-              </div>
-            )}
-          </Card>
-        );
-      })}
+      {snap.gpus.map((g, i) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: device index is its identity
+        <DeviceCard key={i} g={g} i={i} title={titles[i]} samples={state.history} onExpand={() => setOpen(i)} />
+      ))}
+      {open !== null && snap.gpus[open] && (
+        <DeviceDialog g={snap.gpus[open]} i={open} title={titles[open]} samples={state.history} onClose={() => setOpen(null)} />
+      )}
       {gpuProcs.length > 0 ? (
         <Processes procs={gpuProcs} machine={machine} memTotal={snap.memTotal} sortBy="gpu" />
       ) : (
@@ -370,16 +500,217 @@ function GpuTab({ state, machine }: { state: MachineState; machine: string }) {
   );
 }
 
+/** One accelerator: usage and memory over time, the vitals in the header. */
+function DeviceCard({ g, i, title, samples, onExpand }: { g: MonitorGpu; i: number; title: string; samples: Sample[]; onExpand: () => void }) {
+  const npu = g.kind === "npu";
+  return (
+    <Card
+      title={title}
+      detail={g.name}
+      action={
+        <button type="button" onClick={onExpand} className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground [&_svg]:size-3.5">
+          <Maximize2 /> {tr("Details")}
+        </button>
+      }
+    >
+      <Vitals g={g} />
+      <div className="grid gap-2 @[420px]:grid-cols-2">
+        <div className="grid gap-0.5">
+          <span className="text-[10.5px] text-muted-foreground">{npu ? tr("AI Core") : tr("Usage")}</span>
+          {g.util != null ? (
+            <TimeChart samples={samples} series={[{ label: "", color: PRIMARY, pick: devPick(i, "util") }]} max={100} format={pctFmt} marks={devMarks(i)} height="h-12" />
+          ) : (
+            <div className="text-[11px] text-muted-foreground">{tr("Not reported")}</div>
+          )}
+        </div>
+        <div className="grid gap-0.5">
+          <span className="text-[10.5px] text-muted-foreground">
+            {npu ? tr("Device memory") : tr("VRAM")}
+            {g.memTotal ? ` · ${fmtBytes(g.memTotal)}` : ""}
+          </span>
+          {g.memTotal ? (
+            <TimeChart samples={samples} series={[{ label: "", color: SECOND, pick: devPick(i, "mem") }]} max={g.memTotal} format={(v) => fmtBytes(v)} marks={devMarks(i)} height="h-12" />
+          ) : (
+            <div className="text-[11px] text-muted-foreground">{tr("Not reported")}</div>
+          )}
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+/** Temperature · power / cap · clock · health · throttling, whatever the device reports. */
+function Vitals({ g }: { g: MonitorGpu }) {
+  const sick = g.health && g.health.toUpperCase() !== "OK";
+  const items: React.ReactNode[] = [];
+  if (g.temp != null)
+    items.push(
+      <span key="t">
+        {tr("Temperature")} <span className={cn("tabular-nums text-foreground/85", g.temp > 80 && "text-warning")}>{g.temp.toFixed(0)}°C</span>
+      </span>,
+    );
+  if (g.power != null)
+    items.push(
+      <span key="p">
+        {tr("Power")}{" "}
+        <span className="tabular-nums text-foreground/85">
+          {g.power.toFixed(0)}
+          {g.powerLimit ? ` / ${g.powerLimit.toFixed(0)}` : ""} W
+        </span>
+      </span>,
+    );
+  if (g.clock != null)
+    items.push(
+      <span key="c">
+        {tr("Clock")} <span className="tabular-nums text-foreground/85">{g.clock.toFixed(0)}{g.clockMax ? ` / ${g.clockMax.toFixed(0)}` : ""} MHz</span>
+      </span>,
+    );
+  if (g.health)
+    items.push(
+      <span key="h">
+        {tr("Health")} <span className={cn(sick ? "font-medium text-warning" : "text-success")}>{g.health}</span>
+      </span>,
+    );
+  const thr = g.throttle ?? [];
+  if (!items.length && !thr.length) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+      {items}
+      {thr.map((r) => (
+        <ThrottleChip key={r} reason={r} />
+      ))}
+    </div>
+  );
+}
+
+/** Everything about one accelerator over time: usage, memory, temperature, power, clock. */
+function DeviceDialog({ g, i, title, samples, onClose }: { g: MonitorGpu; i: number; title: string; samples: Sample[]; onClose: () => void }) {
+  const npu = g.kind === "npu";
+  const has = (f: keyof DevSample) => samples.some((s) => s.devs?.[i]?.[f] != null);
+  const marks = devMarks(i);
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="flex max-h-[calc(100vh-4rem)] max-w-[min(760px,calc(100%-2rem))] flex-col gap-3">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2 pr-8">
+            {title}
+            <span className="truncate text-[12.5px] font-normal text-muted-foreground">{g.name}</span>
+          </DialogTitle>
+          <DialogDescription asChild>
+            <div className="flex items-center gap-2">
+              <span className="min-w-0 flex-1">
+                <Vitals g={g} />
+              </span>
+              <RangePicker />
+            </div>
+          </DialogDescription>
+        </DialogHeader>
+        <div className="grid min-h-0 gap-3 overflow-y-auto sm:grid-cols-2">
+          <Card title={npu ? tr("AI Core") : tr("Usage")}>
+            <TimeChart samples={samples} series={[{ label: "", color: PRIMARY, pick: devPick(i, "util") }]} max={100} format={pctFmt} marks={marks} height="h-28" />
+          </Card>
+          {g.memTotal ? (
+            <Card title={npu ? tr("Device memory") : tr("VRAM")} detail={fmtBytes(g.memTotal)}>
+              <TimeChart samples={samples} series={[{ label: "", color: SECOND, pick: devPick(i, "mem") }]} max={g.memTotal} format={(v) => fmtBytes(v)} marks={marks} height="h-28" />
+            </Card>
+          ) : null}
+          {has("temp") && (
+            <Card title={tr("Temperature")}>
+              <TimeChart samples={samples} series={[{ label: "", color: "var(--warning)", pick: devPick(i, "temp") }]} format={(v) => `${v.toFixed(0)}°C`} minMax={90} marks={marks} height="h-28" />
+            </Card>
+          )}
+          {has("power") && (
+            <Card title={tr("Power")} detail={g.powerLimit ? tr("cap {0} W", { 0: g.powerLimit.toFixed(0) }) : undefined}>
+              <TimeChart
+                samples={samples}
+                series={[{ label: "", color: "var(--term-yellow)", pick: devPick(i, "power") }]}
+                max={g.powerLimit ? g.powerLimit * 1.05 : undefined}
+                format={(v) => `${v.toFixed(0)} W`}
+                marks={marks}
+                height="h-28"
+              />
+            </Card>
+          )}
+          {has("clock") && (
+            <Card title={tr("Clock")} detail={g.clockMax ? tr("max {0} MHz", { 0: g.clockMax.toFixed(0) }) : undefined}>
+              <TimeChart
+                samples={samples}
+                series={[{ label: "", color: "var(--term-cyan)", pick: devPick(i, "clock") }]}
+                max={g.clockMax ? g.clockMax * 1.05 : undefined}
+                format={(v) => `${v.toFixed(0)} MHz`}
+                marks={marks}
+                height="h-28"
+              />
+            </Card>
+          )}
+        </div>
+        {(npu || has("clock")) && (
+          <p className="text-[11px] text-muted-foreground">
+            {npu ? tr("npu-smi doesn't report throttling, so it isn't marked for NPUs.") : tr("Shaded spans: the card was slowed down — red for its temperature limit, yellow for its power cap.")}
+          </p>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** Every core's usage over time, small multiples — readable even with 100+ cores. */
+function CoreHistoryDialog({ open, onClose, samples, cores }: { open: boolean; onClose: () => void; samples: Sample[]; cores: number }) {
+  return (
+    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="flex max-h-[calc(100vh-4rem)] max-w-[min(960px,calc(100%-2rem))] flex-col gap-3">
+        <DialogHeader>
+          <DialogTitle>{tr("Per-core history")}</DialogTitle>
+          <DialogDescription asChild>
+            <div className="flex items-center gap-2">
+              <span className="flex-1">{tr("{0} logical cores, 0–100% each", { 0: cores })}</span>
+              <RangePicker />
+            </div>
+          </DialogDescription>
+        </DialogHeader>
+        {open && (
+          <div className="grid min-h-0 gap-x-3 gap-y-2 overflow-y-auto pr-1" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(120px, 1fr))" }}>
+            {Array.from({ length: cores }, (_, c) => {
+              const now = samples.at(-1)?.cores?.[c] ?? 0;
+              return (
+                // biome-ignore lint/suspicious/noArrayIndexKey: core index is its identity
+                <div key={c} className="grid gap-0.5">
+                  <div className="flex justify-between text-[10.5px] text-muted-foreground tabular-nums">
+                    <span>#{c}</span>
+                    <span className={cn("text-foreground/85", now > 90 && "text-warning")}>{now.toFixed(0)}%</span>
+                  </div>
+                  <TimeChart bare samples={samples} series={[{ label: "", color: PRIMARY, pick: (s) => s.cores?.[c] ?? null }]} max={100} format={pctFmt} marks={cpuMarks} />
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function DiskTab({ snap, history }: { snap: MonitorSnapshot; history: Sample[] }) {
   const totals = snap.disks.reduce((a, d) => ({ r: a.r + d.readRate, w: a.w + d.writeRate }), { r: 0, w: 0 });
   return (
     <>
-      <div className="grid grid-cols-2 gap-1.5">
-        <Tile icon={<ArrowDown />} label={tr("Read")} value={fmtRate(totals.r)} sub={tr("all disks")} />
-        <Tile icon={<ArrowUp />} label={tr("Write")} value={fmtRate(totals.w)} sub={tr("all disks")} />
-      </div>
-      <Card title={tr("Disk activity")}>
-        <DiskIoChart samples={history} />
+      <Card title={tr("Disk activity")} detail={tr("all disks")}>
+        <TimeChart
+          samples={history}
+          series={[
+            { label: tr("Read"), color: PRIMARY, pick: (s) => s.diskR ?? null },
+            { label: tr("Write"), color: SECOND, pick: (s) => s.diskW ?? null },
+          ]}
+          format={fmtRate}
+        />
+        <div className="flex justify-between text-[11px] text-muted-foreground tabular-nums">
+          <span>
+            {tr("Read")} <span className="text-foreground/85">{fmtRate(totals.r)}</span>
+          </span>
+          <span>
+            {tr("Write")} <span className="text-foreground/85">{fmtRate(totals.w)}</span>
+          </span>
+        </div>
       </Card>
       <Card title={tr("File systems")} detail={tr("like df -h")}>
         <div className="grid grid-cols-[minmax(0,1fr)] gap-3">
@@ -594,42 +925,13 @@ function ProcRow({
 
 const pct = (used: number, total: number) => (total ? Math.min(100, (used / total) * 100) : 0);
 
-function Tile({
-  icon,
-  label,
-  value,
-  sub,
-  onClick,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  value: string;
-  sub: string;
-  onClick?: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={!onClick}
-      className="rounded-lg border border-ov/[0.06] bg-ov/[0.03] px-2.5 py-2 text-left transition-colors enabled:hover:border-ov/[0.12] enabled:hover:bg-ov/[0.05] disabled:cursor-default"
-    >
-      <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground [&_svg]:size-3.5">
-        {icon}
-        {label}
-      </div>
-      <div className="mt-0.5 text-[17px] font-semibold tabular-nums">{value}</div>
-      <div className="truncate text-[10.5px] text-muted-foreground tabular-nums">{sub}</div>
-    </button>
-  );
-}
-
-function Card({ title, detail, children }: { title: string; detail?: string; children: React.ReactNode }) {
+function Card({ title, detail, action, children }: { title: string; detail?: string; action?: React.ReactNode; children: React.ReactNode }) {
   return (
     <section className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2 rounded-lg border border-ov/[0.06] bg-ov/[0.02] p-2.5">
       <header className="flex min-w-0 items-baseline gap-2">
-        <h3 className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">{title}</h3>
-        {detail && <span className="min-w-0 truncate text-[11px] text-muted-foreground/70">{detail}</span>}
+        <h3 className="shrink-0 text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">{title}</h3>
+        {detail && <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground/70">{detail}</span>}
+        {action && <span className="ml-auto shrink-0">{action}</span>}
       </header>
       {children}
     </section>
@@ -754,6 +1056,13 @@ interface Series {
   pick: (s: Sample) => number | null;
 }
 
+/** How each slowdown reason is drawn and named. */
+const THROTTLE: Record<Throttle, { band: string; chip: string; short: () => string; long: () => string }> = {
+  thermal: { band: "var(--destructive)", chip: "bg-destructive/15 text-destructive", short: () => tr("Thermal limit"), long: () => tr("Slowed down: temperature limit") },
+  power: { band: "var(--warning)", chip: "bg-warning/18 text-warning", short: () => tr("Power cap"), long: () => tr("Slowed down: power cap") },
+  hw: { band: "var(--muted-foreground)", chip: "bg-ov/10 text-muted-foreground", short: () => tr("HW slowdown"), long: () => tr("Slowed down by the hardware") },
+};
+
 /** "1 min" / "5 min" / "15 min". */
 const rangeLabel = (sec: number) => tr("{0} min", { 0: sec / 60 });
 
@@ -771,32 +1080,45 @@ function gapLimit(s: Sample[]) {
 
 /** A time chart over the chosen range (1 / 5 / 15 min): x is time, so pauses in sampling
  *  show as breaks. One y-axis; hover reads out the values at that moment; the header shows
- *  the latest value, or the average and peak over the range. */
+ *  the latest value, or the average and peak over the range. `marks` shades the spans where
+ *  the device was slowed down (temperature / power limit). `bare`: a sparkline. */
 function TimeChart({
   samples,
   series,
   max: fixedMax,
+  minMax,
   format,
+  marks,
+  height = "h-16",
+  bare,
 }: {
   samples: Sample[];
   series: Series[];
   /** Fixed top of the y-axis (100 for %); unset = fit the data. */
   max?: number;
+  /** When fitting the data: never below this (load: the core count). */
+  minMax?: number;
   format: (v: number) => string;
+  marks?: (s: Sample) => Throttle | null;
+  height?: string;
+  bare?: boolean;
 }) {
   const range = useMonitor((s) => s.range);
+  const id = useMemo(() => `g${Math.random().toString(36).slice(2)}`, []);
+  const [hover, setHover] = useState<number | null>(null);
   const span = range * 1000;
   const now = samples.at(-1)?.t ?? Date.now();
   const t0 = now - span;
+  const firstIn = samples.findIndex((s) => s.t >= t0);
   // One sample before the window keeps the line running into the left edge.
-  const first = Math.max(0, samples.findIndex((s) => s.t >= t0) - 1);
-  const vis = samples.findIndex((s) => s.t >= t0) < 0 ? [] : samples.slice(first);
+  const vis = firstIn < 0 ? [] : samples.slice(Math.max(0, firstIn - 1));
   const gap = gapLimit(vis);
-  const max = fixedMax ?? Math.max(1024, ...vis.flatMap((s) => series.map((se) => se.pick(s) ?? 0))) * 1.15;
-  const x = (t: number) => Math.max(0, ((t - t0) / span) * W);
+  const fit = Math.max(minMax ?? 0, ...vis.flatMap((s) => series.map((se) => se.pick(s) ?? 0)));
+  const max = fixedMax ?? (fit > 0 ? fit * 1.15 : 1);
+  const x = (t: number) => Math.min(W, Math.max(0, ((t - t0) / span) * W));
   const y = (v: number) => H - 2 - (Math.min(Math.max(v, 0), max) / max) * (H - 6);
-  const id = useMemo(() => `g${Math.random().toString(36).slice(2)}`, []);
-  const [hover, setHover] = useState<number | null>(null);
+
+  if (vis.length < 2) return <div className={cn(bare ? "h-9" : height, "rounded-md bg-ov/[0.03]")} />;
 
   const segments = (pick: Series["pick"]) => {
     const segs: [number, number][][] = [];
@@ -816,6 +1138,22 @@ function TimeChart({
   };
   const line = (seg: [number, number][]) => seg.map(([px, py], i) => `${i ? "L" : "M"}${px.toFixed(1)},${py.toFixed(1)}`).join("");
 
+  // Slowdown spans: consecutive samples with the same reason, each widened by half a step.
+  const bands: { from: number; to: number; reason: Throttle }[] = [];
+  if (marks) {
+    for (let i = 0; i < vis.length; i++) {
+      const r = marks(vis[i]);
+      if (!r) continue;
+      const half = Math.min(gap / 2, (vis[i + 1]?.t ?? vis[i].t + 2000) - vis[i].t) / 2 || 1000;
+      const from = vis[i].t - (i ? Math.min(half, (vis[i].t - vis[i - 1].t) / 2) : half);
+      const to = vis[i].t + half;
+      const last = bands.at(-1);
+      if (last && last.reason === r && from - last.to < gap) last.to = to;
+      else bands.push({ from, to, reason: r });
+    }
+  }
+  const inBands = bands.filter((b) => b.to >= t0);
+
   const onMove = (e: React.PointerEvent<SVGSVGElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
     const tp = t0 + ((e.clientX - r.left) / r.width) * span;
@@ -828,72 +1166,105 @@ function TimeChart({
     setHover(best >= 0 && dist <= gap / 2 ? best : null);
   };
 
-  if (vis.length < 2) return <div className="h-16 rounded-md bg-ov/[0.03]" />;
+  const single = series.length === 1;
+  const svg = (
+    <svg
+      viewBox={`0 0 ${W} ${H}`}
+      preserveAspectRatio="none"
+      className={cn(bare ? "h-9" : height, "w-full overflow-visible", !bare && "cursor-crosshair")}
+      onPointerMove={bare ? undefined : onMove}
+      onPointerLeave={bare ? undefined : () => setHover(null)}
+    >
+      <defs>
+        <linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor={series[0].color} stopOpacity="0.28" />
+          <stop offset="1" stopColor={series[0].color} stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      {inBands.map((b) => (
+        <g key={`${b.from}`}>
+          <rect x={x(b.from)} width={Math.max(1.5, x(b.to) - x(b.from))} y="0" height={H} fill={THROTTLE[b.reason].band} fillOpacity="0.13" />
+          <rect x={x(b.from)} width={Math.max(1.5, x(b.to) - x(b.from))} y="0" height="3" fill={THROTTLE[b.reason].band} fillOpacity="0.8" />
+        </g>
+      ))}
+      {!bare &&
+        [0.25, 0.5, 0.75].map((g) => (
+          <line key={`h${g}`} x1="0" x2={W} y1={H * g} y2={H * g} stroke="var(--ov)" strokeOpacity="0.06" vectorEffect="non-scaling-stroke" />
+        ))}
+      {!bare &&
+        [0.25, 0.5, 0.75].map((g) => (
+          <line key={`v${g}`} x1={W * g} x2={W * g} y1="0" y2={H} stroke="var(--ov)" strokeOpacity="0.04" vectorEffect="non-scaling-stroke" />
+        ))}
+      {series.map((s, si) =>
+        segments(s.pick).map((seg, k) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: segments in time order
+          <g key={`${si}-${k}`}>
+            {single && seg.length > 1 && <path d={`${line(seg)}L${seg.at(-1)![0]},${H}L${seg[0][0]},${H}Z`} fill={`url(#${id})`} />}
+            <path d={line(seg)} fill="none" stroke={s.color} strokeWidth={bare ? 1.5 : 2} vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
+          </g>
+        )),
+      )}
+      {!bare && hover !== null && vis[hover] && (
+        <>
+          <line x1={x(vis[hover].t)} x2={x(vis[hover].t)} y1="0" y2={H} stroke="var(--ov)" strokeOpacity="0.3" vectorEffect="non-scaling-stroke" />
+          {series.map((s) => {
+            const v = s.pick(vis[hover]);
+            return v == null ? null : (
+              <circle key={s.label} cx={x(vis[hover].t)} cy={y(v)} r="3.5" fill={s.color} stroke="var(--surface)" strokeWidth="2" vectorEffect="non-scaling-stroke" />
+            );
+          })}
+        </>
+      )}
+    </svg>
+  );
+  if (bare) return svg;
+
   const h = hover !== null && hover < vis.length ? vis[hover] : null;
   const last = vis.at(-1)!;
   const inRange = vis.filter((s) => s.t >= t0);
-  const stat = (pick: Series["pick"]) => {
-    const v = inRange.map(pick).filter((n): n is number => n != null);
-    return v.length ? { avg: v.reduce((a, b) => a + b, 0) / v.length, peak: Math.max(...v) } : null;
-  };
-  const single = series.length === 1;
-  const st = single ? stat(series[0].pick) : null;
+  const st = single
+    ? (() => {
+        const v = inRange.map(series[0].pick).filter((n): n is number => n != null);
+        return v.length ? { avg: v.reduce((a, b) => a + b, 0) / v.length, peak: Math.max(...v) } : null;
+      })()
+    : null;
+  const hoverMark = h && marks ? marks(h) : null;
+  const counts = (Object.keys(THROTTLE) as Throttle[]).map((r) => [r, inBands.filter((b) => b.reason === r).length] as const).filter(([, n]) => n);
 
   return (
     <div className="grid gap-1">
       <div className="flex min-w-0 items-baseline gap-3 text-[10.5px] text-muted-foreground tabular-nums">
         {single ? (
-          <span className="text-[12px] font-medium text-foreground">{format(series[0].pick(h ?? last) ?? 0)}</span>
+          <span className="text-[12px] font-medium text-foreground">{(() => { const v = series[0].pick(h ?? last); return v == null ? "–" : format(v); })()}</span>
         ) : (
-          series.map((s) => (
-            <span key={s.label} className="flex items-center gap-1 text-[11px]">
-              <span className="h-0.5 w-3 rounded-full" style={{ background: s.color }} />
-              <span>{s.label}</span>
-              <span className="font-medium text-foreground">{format(s.pick(h ?? last) ?? 0)}</span>
-            </span>
-          ))
+          series.map((s) => {
+            const v = s.pick(h ?? last);
+            return (
+              <span key={s.label} className="flex items-center gap-1 text-[11px]">
+                <span className="h-0.5 w-3 rounded-full" style={{ background: s.color }} />
+                <span>{s.label}</span>
+                <span className="font-medium text-foreground">{v == null ? "–" : format(v)}</span>
+              </span>
+            );
+          })
         )}
-        <span className="ml-auto truncate">
-          {h ? clock(h.t) : st ? tr("avg {0} · peak {1}", { 0: format(st.avg), 1: format(st.peak) }) : ""}
+        <span className={cn("ml-auto truncate", hoverMark && "font-medium text-foreground")}>
+          {h ? `${clock(h.t)}${hoverMark ? ` · ${THROTTLE[hoverMark].long()}` : ""}` : st ? tr("avg {0} · peak {1}", { 0: format(st.avg), 1: format(st.peak) }) : ""}
         </span>
       </div>
-      <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="h-16 w-full cursor-crosshair overflow-visible" onPointerMove={onMove} onPointerLeave={() => setHover(null)}>
-        <defs>
-          <linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stopColor={series[0].color} stopOpacity="0.28" />
-            <stop offset="1" stopColor={series[0].color} stopOpacity="0" />
-          </linearGradient>
-        </defs>
-        {[0.25, 0.5, 0.75].map((g) => (
-          <line key={`h${g}`} x1="0" x2={W} y1={H * g} y2={H * g} stroke="var(--ov)" strokeOpacity="0.06" vectorEffect="non-scaling-stroke" />
-        ))}
-        {[0.25, 0.5, 0.75].map((g) => (
-          <line key={`v${g}`} x1={W * g} x2={W * g} y1="0" y2={H} stroke="var(--ov)" strokeOpacity="0.04" vectorEffect="non-scaling-stroke" />
-        ))}
-        {series.map((s, si) =>
-          segments(s.pick).map((seg, k) => (
-            // biome-ignore lint/suspicious/noArrayIndexKey: segments in time order
-            <g key={`${s.label}${k}`}>
-              {single && seg.length > 1 && <path d={`${line(seg)}L${seg.at(-1)![0]},${H}L${seg[0][0]},${H}Z`} fill={`url(#${id})`} />}
-              <path d={line(seg)} fill="none" stroke={s.color} strokeWidth="2" vectorEffect="non-scaling-stroke" strokeLinejoin="round" opacity={si ? 0.9 : 1} />
-            </g>
-          )),
-        )}
-        {h && (
-          <>
-            <line x1={x(h.t)} x2={x(h.t)} y1="0" y2={H} stroke="var(--ov)" strokeOpacity="0.3" vectorEffect="non-scaling-stroke" />
-            {series.map((s) => {
-              const v = s.pick(h);
-              return v == null ? null : (
-                <circle key={s.label} cx={x(h.t)} cy={y(v)} r="3.5" fill={s.color} stroke="var(--surface)" strokeWidth="2" vectorEffect="non-scaling-stroke" />
-              );
-            })}
-          </>
-        )}
-      </svg>
-      <div className="flex justify-between text-[9.5px] text-muted-foreground/70 tabular-nums">
+      {svg}
+      <div className="flex items-center justify-between gap-2 text-[9.5px] text-muted-foreground/70 tabular-nums">
         <span>−{rangeLabel(range)}</span>
-        <span>−{rangeLabel(range / 2)}</span>
+        {counts.length > 0 && (
+          <span className="flex min-w-0 items-center gap-2 truncate">
+            {counts.map(([r, n]) => (
+              <span key={r} className="flex items-center gap-1">
+                <span className="size-2 rounded-[2px]" style={{ background: THROTTLE[r].band }} />
+                {THROTTLE[r].short()} ×{n}
+              </span>
+            ))}
+          </span>
+        )}
         <span>{tr("now")}</span>
       </div>
     </div>
@@ -926,32 +1297,3 @@ const pctFmt = (v: number) => `${v.toFixed(0)}%`;
 const PRIMARY = "var(--primary)";
 const SECOND = "var(--term-magenta)";
 
-function UsageChart({ samples, pick }: { samples: Sample[]; pick: Series["pick"] }) {
-  return <TimeChart samples={samples} series={[{ label: "", color: PRIMARY, pick }]} max={100} format={pctFmt} />;
-}
-
-function NetChart({ samples }: { samples: Sample[] }) {
-  return (
-    <TimeChart
-      samples={samples}
-      series={[
-        { label: tr("Down"), color: PRIMARY, pick: (s) => s.rx },
-        { label: tr("Up"), color: SECOND, pick: (s) => s.tx },
-      ]}
-      format={fmtRate}
-    />
-  );
-}
-
-function DiskIoChart({ samples }: { samples: Sample[] }) {
-  return (
-    <TimeChart
-      samples={samples}
-      series={[
-        { label: tr("Read"), color: PRIMARY, pick: (s) => s.diskR ?? null },
-        { label: tr("Write"), color: SECOND, pick: (s) => s.diskW ?? null },
-      ]}
-      format={fmtRate}
-    />
-  );
-}
